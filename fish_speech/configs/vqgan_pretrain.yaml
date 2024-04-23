@@ -2,7 +2,7 @@ defaults:
   - base
   - _self_
 
-project: vq-gan-group-fsq-8x1024-wn-20x768-cond
+project: vq-gan-pretrain
 
 # Lightning Trainer
 trainer:
