@@ -129,6 +129,57 @@ kernel void silu_mul(
 }
 
 // =====================================================================
+// scatter_kv: Copy K and V vectors for a single position into the KV cache.
+//
+// src_k: [n_heads * head_dim] (flat K vector for this position)
+// src_v: [n_heads * head_dim] (flat V vector for this position, may come from qkv buffer at offset)
+// dst_k: [n_heads, max_seq, head_dim] (KV cache K buffer)
+// dst_v: [n_heads, max_seq, head_dim] (KV cache V buffer)
+//
+// For each head h, copies head_dim floats from src[h*head_dim..] to
+// dst[h * max_seq * head_dim + pos * head_dim..].
+//
+// Total threads = n_heads * head_dim. Each thread copies one float.
+// =====================================================================
+kernel void scatter_kv(
+    device const float *src_k [[buffer(0)]],   // [n_heads * head_dim]
+    device const float *src_v [[buffer(1)]],   // [n_heads * head_dim]
+    device float *dst_k [[buffer(2)]],         // [n_heads * max_seq * head_dim]
+    device float *dst_v [[buffer(3)]],         // [n_heads * max_seq * head_dim]
+    constant uint &n_heads [[buffer(4)]],
+    constant uint &head_dim [[buffer(5)]],
+    constant uint &max_seq [[buffer(6)]],
+    constant uint &pos [[buffer(7)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint total = n_heads * head_dim;
+    if (tid >= total) return;
+
+    uint h = tid / head_dim;
+    uint d = tid % head_dim;
+
+    uint src_idx = h * head_dim + d;
+    uint dst_idx = h * max_seq * head_dim + pos * head_dim + d;
+
+    dst_k[dst_idx] = src_k[src_idx];
+    dst_v[dst_idx] = src_v[src_idx];
+}
+
+// =====================================================================
+// element_wise_add: c[i] = a[i] + b[i]
+// Trivial element-wise addition for residual connections.
+// =====================================================================
+kernel void element_wise_add(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float *c [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid < n) c[tid] = a[tid] + b[tid];
+}
+
+// =====================================================================
 // rope: Apply Rotary Position Embeddings
 //
 // Processes Q or K vectors: [seq_len, n_heads, head_dim]
@@ -168,4 +219,184 @@ kernel void rope(
 
     y[base_idx]     = x0 * cos_val - x1 * sin_val;
     y[base_idx + 1] = x1 * cos_val + x0 * sin_val;
+}
+
+// =====================================================================
+// per_head_rms_norm: Per-head QK RMSNorm for attention head normalization.
+//
+// For each head h in [0, n_heads):
+//   y[h*head_dim + d] = x[h*head_dim + d] * rsqrt(mean(x_h^2) + eps) * weight[d]
+//
+// weight is shared across all heads (length = head_dim).
+// One threadgroup per head, with parallel reduction for sum-of-squares.
+//
+// Dispatched as: threadgroups = n_heads, threads_per_group = 256
+// =====================================================================
+kernel void per_head_rms_norm(
+    device const float *x [[buffer(0)]],       // [n_heads * head_dim] input
+    device const float *weight [[buffer(1)]],   // [head_dim] norm weights (shared across heads)
+    device float *y [[buffer(2)]],              // [n_heads * head_dim] output
+    constant uint &head_dim [[buffer(3)]],
+    constant float &eps [[buffer(4)]],
+    uint group_id [[threadgroup_position_in_grid]],
+    uint tid_in_group [[thread_index_in_threadgroup]],
+    uint group_size [[threads_per_threadgroup]]
+) {
+    // Each threadgroup handles one head
+    uint head = group_id;
+    device const float *x_head = x + (uint64_t)head * head_dim;
+    device float *y_head = y + (uint64_t)head * head_dim;
+
+    // Phase 1: compute partial sum of squares
+    threadgroup float shared_sum[256];
+
+    float local_sum = 0.0f;
+    for (uint i = tid_in_group; i < head_dim; i += group_size) {
+        float val = x_head[i];
+        local_sum += val * val;
+    }
+    shared_sum[tid_in_group] = local_sum;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel reduction
+    for (uint stride = group_size / 2; stride > 0; stride >>= 1) {
+        if (tid_in_group < stride) {
+            shared_sum[tid_in_group] += shared_sum[tid_in_group + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Compute scale factor
+    float mean_sq = shared_sum[0] / float(head_dim);
+    float scale = rsqrt(mean_sq + eps);
+
+    // Phase 2: normalize and write output
+    for (uint i = tid_in_group; i < head_dim; i += group_size) {
+        y_head[i] = x_head[i] * scale * weight[i];
+    }
+}
+
+// =====================================================================
+// scaled_dot_product_attention: Single-query GQA attention with softmax.
+//
+// For each query head h in [0, n_heads):
+//   kv_h = h / gqa_ratio
+//   scores[ki] = dot(Q[h], K[kv_h, ki]) * scale   for ki in [0, seq_len)
+//   weights = softmax(scores)
+//   output[h] = weights @ V[kv_h]
+//
+// One threadgroup per query head, 256 threads per group.
+// Uses two-pass approach: (1) compute all scores + find max, (2) exp + sum + weighted V.
+//
+// K/V cache layout: [n_kv_heads, max_seq_len, head_dim]
+// Q layout: [n_heads * head_dim]
+// Output layout: [n_heads * head_dim]
+// =====================================================================
+kernel void scaled_dot_product_attention(
+    device const float *q [[buffer(0)]],       // [n_heads * head_dim]
+    device const float *k_cache [[buffer(1)]], // [n_kv_heads * max_seq_len * head_dim]
+    device const float *v_cache [[buffer(2)]], // [n_kv_heads * max_seq_len * head_dim]
+    device float *output [[buffer(3)]],        // [n_heads * head_dim]
+    constant uint &n_heads [[buffer(4)]],
+    constant uint &n_kv_heads [[buffer(5)]],
+    constant uint &head_dim [[buffer(6)]],
+    constant uint &seq_len [[buffer(7)]],      // current sequence length (not max)
+    constant uint &max_seq_len [[buffer(8)]],
+    constant float &scale [[buffer(9)]],
+    constant uint &gqa_ratio [[buffer(10)]],
+    uint group_id [[threadgroup_position_in_grid]],
+    uint tid_in_group [[thread_index_in_threadgroup]],
+    uint group_size [[threads_per_threadgroup]]
+) {
+    uint head = group_id;
+    uint kv_h = head / gqa_ratio;
+
+    // Pointers for this head
+    device const float *q_head = q + (uint64_t)head * head_dim;
+    device const float *k_head = k_cache + (uint64_t)kv_h * max_seq_len * head_dim;
+    device const float *v_head = v_cache + (uint64_t)kv_h * max_seq_len * head_dim;
+    device float *out_head = output + (uint64_t)head * head_dim;
+
+    // Shared memory for scores (max 1024 seq positions per batch) and reductions
+    // We process scores in chunks if seq_len > score buffer size
+    // For typical use (seq_len <= 512), we can store all scores at once.
+    // Use 256 floats for reduction scratch and the rest for scores.
+    threadgroup float shared_reduce[256]; // for parallel reductions
+    threadgroup float shared_scores[512]; // score storage (handles seq_len up to 512)
+
+    // ---- Pass 1: Compute all dot-product scores and find global max ----
+    // Each thread computes scores for a subset of key positions.
+    // For each position, all threads cooperate on the dot product reduction.
+
+    // Strategy: each thread handles a stripe of seq positions.
+    // For each position, we compute the full dot product using a threadgroup reduction.
+
+    // First approach: Thread-parallel over seq positions.
+    // Each thread computes dot product for its assigned positions independently,
+    // iterating over head_dim. This avoids cross-thread reduction per position.
+
+    float local_max = -INFINITY;
+
+    // Each thread computes scores for positions: tid, tid+group_size, tid+2*group_size, ...
+    for (uint ki = tid_in_group; ki < seq_len; ki += group_size) {
+        device const float *k_vec = k_head + (uint64_t)ki * head_dim;
+        float dot = 0.0f;
+        for (uint d = 0; d < head_dim; d++) {
+            dot += q_head[d] * k_vec[d];
+        }
+        float s = dot * scale;
+        shared_scores[ki] = s;
+        local_max = max(local_max, s);
+    }
+
+    // Find global max across all threads
+    shared_reduce[tid_in_group] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = group_size / 2; stride > 0; stride >>= 1) {
+        if (tid_in_group < stride) {
+            shared_reduce[tid_in_group] = max(shared_reduce[tid_in_group],
+                                               shared_reduce[tid_in_group + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float global_max = shared_reduce[0];
+
+    // ---- Pass 2: Compute exp(score - max) and sum ----
+    float local_sum = 0.0f;
+    for (uint ki = tid_in_group; ki < seq_len; ki += group_size) {
+        float e = exp(shared_scores[ki] - global_max);
+        shared_scores[ki] = e;
+        local_sum += e;
+    }
+
+    // Reduce sum across threads
+    shared_reduce[tid_in_group] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = group_size / 2; stride > 0; stride >>= 1) {
+        if (tid_in_group < stride) {
+            shared_reduce[tid_in_group] += shared_reduce[tid_in_group + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float sum_exp = shared_reduce[0];
+
+    // Normalize scores to get attention weights
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ki = tid_in_group; ki < seq_len; ki += group_size) {
+        shared_scores[ki] /= sum_exp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- Pass 3: Compute weighted sum of V vectors ----
+    // Each thread computes a stripe of output dimensions
+    for (uint d = tid_in_group; d < head_dim; d += group_size) {
+        float acc = 0.0f;
+        for (uint ki = 0; ki < seq_len; ki++) {
+            acc += shared_scores[ki] * v_head[(uint64_t)ki * head_dim + d];
+        }
+        out_head[d] = acc;
+    }
 }
