@@ -404,6 +404,158 @@ fn gqa_causal_attention(
     out
 }
 
+/// Causal attention with a position offset: Q has fewer rows than K/V.
+///
+/// Q shape: [q_len, n_head, head_dim]       — only the NEW tokens
+/// K shape: [kv_len, n_kv_head, head_dim]   — ALL tokens (cached prefix + new)
+/// V shape: [kv_len, n_kv_head, head_dim]   — ALL tokens (cached prefix + new)
+///
+/// `q_offset` is the absolute position of the first Q token. The causal mask
+/// allows query at index `qi` (absolute position `q_offset + qi`) to attend to
+/// key at index `ki` only if `ki <= q_offset + qi`.
+///
+/// Returns [q_len, n_head * head_dim].
+fn gqa_causal_attention_with_offset(
+    q: &Array3<f32>,
+    k: &Array3<f32>,
+    v: &Array3<f32>,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    q_offset: usize,
+) -> Array2<f32> {
+    let q_len = q.shape()[0];
+    let kv_len = k.shape()[0];
+    let gqa_ratio = n_head / n_kv_head;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    // Output: [q_len, n_head * head_dim]
+    let mut out = Array2::<f32>::zeros((q_len, n_head * head_dim));
+
+    for h in 0..n_head {
+        let kv_h = h / gqa_ratio;
+
+        // Compute attention scores: [q_len, kv_len]
+        let mut scores = Array2::<f32>::zeros((q_len, kv_len));
+        for qi in 0..q_len {
+            let abs_pos = q_offset + qi;
+            for ki in 0..kv_len {
+                if ki > abs_pos {
+                    // Causal: future positions get -inf
+                    scores[[qi, ki]] = f32::NEG_INFINITY;
+                } else {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q[[qi, h, d]] * k[[ki, kv_h, d]];
+                    }
+                    scores[[qi, ki]] = dot * scale;
+                }
+            }
+        }
+
+        // Softmax per query position
+        for qi in 0..q_len {
+            let max_score = scores
+                .row(qi)
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_exp = 0.0f32;
+            for ki in 0..kv_len {
+                let e = (scores[[qi, ki]] - max_score).exp();
+                scores[[qi, ki]] = e;
+                sum_exp += e;
+            }
+            for ki in 0..kv_len {
+                scores[[qi, ki]] /= sum_exp;
+            }
+        }
+
+        // Weighted sum of values
+        for qi in 0..q_len {
+            for d in 0..head_dim {
+                let mut val = 0.0f32;
+                for ki in 0..kv_len {
+                    val += scores[[qi, ki]] * v[[ki, kv_h, d]];
+                }
+                out[[qi, h * head_dim + d]] = val;
+            }
+        }
+    }
+
+    out
+}
+
+/// Windowed causal attention: each query position attends only to the last
+/// `window_size` key positions (instead of all previous positions). This turns
+/// O(n^2) full attention into O(n * window_size).
+///
+/// The mask is: position qi can attend to position ki iff ki <= qi AND
+/// qi - ki < window_size. Positions outside the window are skipped entirely
+/// (not just masked to -inf), so the inner loops are bounded by window_size.
+///
+/// When window_size >= seq_len this is equivalent to full causal attention.
+fn gqa_windowed_causal_attention(
+    q: &Array3<f32>,
+    k: &Array3<f32>,
+    v: &Array3<f32>,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    window_size: usize,
+) -> Array2<f32> {
+    let seq_len = q.shape()[0];
+    let gqa_ratio = n_head / n_kv_head;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    // Output: [seq_len, n_head * head_dim]
+    let mut out = Array2::<f32>::zeros((seq_len, n_head * head_dim));
+
+    for h in 0..n_head {
+        let kv_h = h / gqa_ratio;
+
+        for qi in 0..seq_len {
+            // Window: attend to positions [ki_start, qi] inclusive
+            let ki_start = qi.saturating_sub(window_size - 1);
+            let ki_end = qi + 1; // exclusive upper bound
+            let win_len = ki_end - ki_start;
+
+            // Compute attention scores only within the window
+            let mut scores = vec![0.0f32; win_len];
+            for (wi, ki) in (ki_start..ki_end).enumerate() {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q[[qi, h, d]] * k[[ki, kv_h, d]];
+                }
+                scores[wi] = dot * scale;
+            }
+
+            // Softmax over the window
+            let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_exp = 0.0f32;
+            for s in scores.iter_mut() {
+                let e = (*s - max_score).exp();
+                *s = e;
+                sum_exp += e;
+            }
+            for s in scores.iter_mut() {
+                *s /= sum_exp;
+            }
+
+            // Weighted sum of values within the window
+            for d in 0..head_dim {
+                let mut val = 0.0f32;
+                for (wi, ki) in (ki_start..ki_end).enumerate() {
+                    val += scores[wi] * v[[ki, kv_h, d]];
+                }
+                out[[qi, h * head_dim + d]] = val;
+            }
+        }
+    }
+
+    out
+}
+
 // =====================================================================
 // Model weight loader
 // =====================================================================
@@ -4281,8 +4433,8 @@ fn quantizer_post_module_transformer(
         let q_rot = apply_rotary_emb(&q_3d, &pos_freqs);
         let k_rot = apply_rotary_emb(&k_3d, &pos_freqs);
 
-        // GQA causal attention (n_kv_head == n_head here)
-        let attn_out = gqa_causal_attention(&q_rot, &k_rot, &v_3d, n_head, n_head, head_dim);
+        // GQA windowed causal attention (window_size=128 from DAC config)
+        let attn_out = gqa_windowed_causal_attention(&q_rot, &k_rot, &v_3d, n_head, n_head, head_dim, 128);
 
         // Output projection
         let wo_data = codec.load_flat(&format!("{}.attention.wo.weight", lp));
@@ -5439,6 +5591,80 @@ impl GpuSlowKvCache {
         }
         self.len += n_positions;
     }
+
+    /// Snapshot the full K and V buffer contents as raw byte vectors.
+    /// Copies the entire buffer (not just the filled region) for simplicity.
+    fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
+        let size = self.n_heads * self.max_seq * self.head_dim * std::mem::size_of::<f32>();
+        let k_data = unsafe {
+            let src = self.k_buf.contents() as *const u8;
+            std::slice::from_raw_parts(src, size).to_vec()
+        };
+        let v_data = unsafe {
+            let src = self.v_buf.contents() as *const u8;
+            std::slice::from_raw_parts(src, size).to_vec()
+        };
+        (k_data, v_data)
+    }
+
+    /// Restore K and V buffer contents from raw byte vectors and reset the fill length.
+    fn restore(&mut self, k_data: &[u8], v_data: &[u8], len: usize) {
+        let size = self.n_heads * self.max_seq * self.head_dim * std::mem::size_of::<f32>();
+        assert_eq!(k_data.len(), size, "k_data length mismatch");
+        assert_eq!(v_data.len(), size, "v_data length mismatch");
+        unsafe {
+            let dst = self.k_buf.contents() as *mut u8;
+            std::ptr::copy_nonoverlapping(k_data.as_ptr(), dst, size);
+            let dst = self.v_buf.contents() as *mut u8;
+            std::ptr::copy_nonoverlapping(v_data.as_ptr(), dst, size);
+        }
+        self.len = len;
+    }
+}
+
+/// Snapshot of all slow transformer KV caches, capturing buffer contents and geometry.
+struct KvSnapshot {
+    /// Raw bytes for each layer's K buffer
+    k_data: Vec<Vec<u8>>,
+    /// Raw bytes for each layer's V buffer
+    v_data: Vec<Vec<u8>>,
+    /// Number of positions filled at snapshot time
+    len: usize,
+    /// Buffer geometry needed for restore
+    n_heads: usize,
+    max_seq: usize,
+    head_dim: usize,
+}
+
+/// Snapshot all slow KV caches into a single KvSnapshot.
+fn snapshot_kv_caches(caches: &[GpuSlowKvCache]) -> KvSnapshot {
+    assert!(!caches.is_empty(), "no caches to snapshot");
+    let first = &caches[0];
+    let len = first.len;
+    let n_heads = first.n_heads;
+    let max_seq = first.max_seq;
+    let head_dim = first.head_dim;
+
+    let mut k_data = Vec::with_capacity(caches.len());
+    let mut v_data = Vec::with_capacity(caches.len());
+    for cache in caches {
+        assert_eq!(cache.len, len, "all caches must have the same fill length");
+        let (k, v) = cache.snapshot();
+        k_data.push(k);
+        v_data.push(v);
+    }
+    KvSnapshot { k_data, v_data, len, n_heads, max_seq, head_dim }
+}
+
+/// Restore all slow KV caches from a KvSnapshot.
+fn restore_kv_caches(caches: &mut [GpuSlowKvCache], snapshot: &KvSnapshot) {
+    assert_eq!(caches.len(), snapshot.k_data.len(), "cache count mismatch");
+    for (i, cache) in caches.iter_mut().enumerate() {
+        assert_eq!(cache.n_heads, snapshot.n_heads, "n_heads mismatch on layer {}", i);
+        assert_eq!(cache.max_seq, snapshot.max_seq, "max_seq mismatch on layer {}", i);
+        assert_eq!(cache.head_dim, snapshot.head_dim, "head_dim mismatch on layer {}", i);
+        cache.restore(&snapshot.k_data[i], &snapshot.v_data[i], snapshot.len);
+    }
 }
 
 /// GPU-resident KV cache for one fast transformer layer.
@@ -5957,6 +6183,236 @@ fn prefill_slow_layer_gpu(
     &h + &ffn_out
 }
 
+/// Prefill a slow transformer layer with an already-populated KV cache.
+///
+/// Like `prefill_slow_layer_gpu`, but assumes the KV cache already contains
+/// `kv_cache.len` entries from a prior prefill (the reference prefix). The new
+/// text tokens' K/V are appended, then attention is computed with Q covering
+/// only the new tokens while K/V span the full cached range (prefix + text).
+///
+/// `freqs_gpu` must contain RoPE frequencies for the *new* token positions
+/// (i.e., positions kv_cache.len .. kv_cache.len + seq_len, already sliced
+/// before calling this function).
+fn prefill_slow_layer_gpu_with_cache(
+    gpu: &GpuContext,
+    x: &Array2<f32>,
+    gw: &GpuLayerWeights,
+    freqs_gpu: &metal::Buffer,
+    kv_cache: &mut GpuSlowKvCache,
+) -> Array2<f32> {
+    let seq_len = x.nrows();
+    let q_offset = kv_cache.len; // absolute position of the first new token
+
+    // 1. RMSNorm before attention
+    let x_flat = x.as_slice().unwrap();
+    let x_buf = gpu.upload_f32(x_flat);
+    let norm_out_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &x_buf,
+        &gw.attn_norm_w,
+        &norm_out_buf,
+        seq_len as u32,
+        DIM as u32,
+        NORM_EPS,
+    );
+    let x_norm_data = gpu.read_f32(&norm_out_buf, seq_len * DIM);
+
+    // 2. QKV projection via cblas_sgemm
+    let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM;
+    let mut qkv_flat = vec![0.0f32; seq_len * qkv_out_size];
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,
+            qkv_out_size as i32,
+            DIM as i32,
+            1.0,
+            x_norm_data.as_ptr(),
+            DIM as i32,
+            gw.wqkv_f32.as_ptr(),
+            DIM as i32,
+            0.0,
+            qkv_flat.as_mut_ptr(),
+            qkv_out_size as i32,
+        );
+    }
+
+    // 3. Reshape QKV into separate Q, K, V arrays
+    let q_size = N_HEAD * HEAD_DIM;
+    let kv_size = N_LOCAL_HEADS * HEAD_DIM;
+
+    let mut q_3d = Array3::<f32>::zeros((seq_len, N_HEAD, HEAD_DIM));
+    let mut k_3d = Array3::<f32>::zeros((seq_len, N_LOCAL_HEADS, HEAD_DIM));
+    let mut v_3d = Array3::<f32>::zeros((seq_len, N_LOCAL_HEADS, HEAD_DIM));
+
+    for s in 0..seq_len {
+        let base = s * qkv_out_size;
+        for i in 0..q_size {
+            let h = i / HEAD_DIM;
+            let d = i % HEAD_DIM;
+            q_3d[[s, h, d]] = qkv_flat[base + i];
+        }
+        for i in 0..kv_size {
+            let h = i / HEAD_DIM;
+            let d = i % HEAD_DIM;
+            k_3d[[s, h, d]] = qkv_flat[base + q_size + i];
+            v_3d[[s, h, d]] = qkv_flat[base + q_size + kv_size + i];
+        }
+    }
+
+    // 4. QK norm (CPU, per-head)
+    let q_normed = per_head_rms_norm(&q_3d, &Array1::from(gw.q_norm_w.clone()), NORM_EPS);
+    let k_normed = per_head_rms_norm(&k_3d, &Array1::from(gw.k_norm_w.clone()), NORM_EPS);
+
+    // 5. RoPE (GPU) — freqs_gpu is already sliced for the new token positions
+    let q_flat_vec: Vec<f32> = q_normed.iter().cloned().collect();
+    let k_flat_vec: Vec<f32> = k_normed.iter().cloned().collect();
+
+    let q_buf = gpu.upload_f32(&q_flat_vec);
+    let k_buf = gpu.upload_f32(&k_flat_vec);
+    let q_rope_buf = gpu.alloc_buffer((seq_len * N_HEAD * HEAD_DIM * 4) as u64);
+    let k_rope_buf = gpu.alloc_buffer((seq_len * N_LOCAL_HEADS * HEAD_DIM * 4) as u64);
+
+    gpu.gpu_rope(&q_buf, freqs_gpu, &q_rope_buf, seq_len as u32, N_HEAD as u32, HEAD_DIM as u32);
+    gpu.gpu_rope(&k_buf, freqs_gpu, &k_rope_buf, seq_len as u32, N_LOCAL_HEADS as u32, HEAD_DIM as u32);
+
+    let q_rope_data = gpu.read_f32(&q_rope_buf, seq_len * N_HEAD * HEAD_DIM);
+    let k_rope_data = gpu.read_f32(&k_rope_buf, seq_len * N_LOCAL_HEADS * HEAD_DIM);
+
+    // 6. Append new K/V to cache (K already has RoPE, V does not need it)
+    let v_flat_vec: Vec<f32> = v_3d.iter().cloned().collect();
+    kv_cache.append(&k_rope_data, &v_flat_vec, seq_len);
+
+    // 7. Read FULL K/V from cache (prefix + newly appended text)
+    let total_kv_len = kv_cache.len;
+    let k_ptr = kv_cache.k_buf.contents() as *const f32;
+    let v_ptr = kv_cache.v_buf.contents() as *const f32;
+
+    let mut full_k = Array3::<f32>::zeros((total_kv_len, N_LOCAL_HEADS, HEAD_DIM));
+    let mut full_v = Array3::<f32>::zeros((total_kv_len, N_LOCAL_HEADS, HEAD_DIM));
+    for h in 0..N_LOCAL_HEADS {
+        for t in 0..total_kv_len {
+            let base = h * kv_cache.max_seq * HEAD_DIM + t * HEAD_DIM;
+            for d in 0..HEAD_DIM {
+                full_k[[t, h, d]] = unsafe { *k_ptr.add(base + d) };
+                full_v[[t, h, d]] = unsafe { *v_ptr.add(base + d) };
+            }
+        }
+    }
+
+    // 8. GQA causal attention with offset
+    let q_rope = Array3::from_shape_vec((seq_len, N_HEAD, HEAD_DIM), q_rope_data)
+        .expect("reshape q_rope");
+    let attn_out = gqa_causal_attention_with_offset(
+        &q_rope, &full_k, &full_v, N_HEAD, N_LOCAL_HEADS, HEAD_DIM, q_offset,
+    );
+
+    // 9. Output projection via cblas_sgemm
+    let attn_flat = attn_out.as_slice().unwrap();
+    let attn_cols = N_HEAD * HEAD_DIM;
+    let mut proj_flat = vec![0.0f32; seq_len * DIM];
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,
+            DIM as i32,
+            attn_cols as i32,
+            1.0,
+            attn_flat.as_ptr(),
+            attn_cols as i32,
+            gw.wo_f32.as_ptr(),
+            attn_cols as i32,
+            0.0,
+            proj_flat.as_mut_ptr(),
+            DIM as i32,
+        );
+    }
+    let proj = Array2::from_shape_vec((seq_len, DIM), proj_flat).expect("reshape proj");
+
+    let h = x + &proj;
+
+    // 10. FFN RMSNorm
+    let h_flat = h.as_slice().unwrap();
+    let h_buf = gpu.upload_f32(h_flat);
+    let h_norm_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
+    gpu.gpu_rms_norm(&h_buf, &gw.ffn_norm_w, &h_norm_buf, seq_len as u32, DIM as u32, NORM_EPS);
+    let h_norm_data = gpu.read_f32(&h_norm_buf, seq_len * DIM);
+
+    // 11. Gate + Up projections via cblas_sgemm
+    let mut gate_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
+    let mut up_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,
+            INTERMEDIATE_SIZE as i32,
+            DIM as i32,
+            1.0,
+            h_norm_data.as_ptr(),
+            DIM as i32,
+            gw.w1_f32.as_ptr(),
+            DIM as i32,
+            0.0,
+            gate_flat.as_mut_ptr(),
+            INTERMEDIATE_SIZE as i32,
+        );
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,
+            INTERMEDIATE_SIZE as i32,
+            DIM as i32,
+            1.0,
+            h_norm_data.as_ptr(),
+            DIM as i32,
+            gw.w3_f32.as_ptr(),
+            DIM as i32,
+            0.0,
+            up_flat.as_mut_ptr(),
+            INTERMEDIATE_SIZE as i32,
+        );
+    }
+
+    // 12. SiLU*mul
+    let total_intermediate = (seq_len * INTERMEDIATE_SIZE) as u32;
+    let gate_buf = gpu.upload_f32(&gate_flat);
+    let up_buf = gpu.upload_f32(&up_flat);
+    let gate_up_buf = gpu.alloc_buffer((seq_len * INTERMEDIATE_SIZE * 4) as u64);
+    gpu.gpu_silu_mul(&gate_buf, &up_buf, &gate_up_buf, total_intermediate);
+    let gate_up_data = gpu.read_f32(&gate_up_buf, seq_len * INTERMEDIATE_SIZE);
+
+    // 13. Down projection via cblas_sgemm
+    let mut ffn_out_flat = vec![0.0f32; seq_len * DIM];
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,
+            DIM as i32,
+            INTERMEDIATE_SIZE as i32,
+            1.0,
+            gate_up_data.as_ptr(),
+            INTERMEDIATE_SIZE as i32,
+            gw.w2_f32.as_ptr(),
+            INTERMEDIATE_SIZE as i32,
+            0.0,
+            ffn_out_flat.as_mut_ptr(),
+            DIM as i32,
+        );
+    }
+    let ffn_out = Array2::from_shape_vec((seq_len, DIM), ffn_out_flat).expect("reshape ffn_out");
+
+    &h + &ffn_out
+}
+
 // =====================================================================
 // Sampling functions
 // =====================================================================
@@ -6043,6 +6499,131 @@ struct GenerateConfig {
     seed: u64,
 }
 
+/// Split text into sentence chunks for independent generation.
+/// Splits at: sentence-ending punctuation (.!?) and paragraph breaks (\n).
+fn chunk_text(text: &str) -> Vec<String> {
+    let mut sentences: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Split on newline (paragraph break)
+        if chars[i] == '\n' {
+            let trimmed = current.trim().to_string();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed);
+            }
+            current.clear();
+            i += 1;
+            continue;
+        }
+
+        current.push(chars[i]);
+
+        // Split on sentence-ending punctuation
+        if (chars[i] == '.' || chars[i] == '!' || chars[i] == '?')
+            && (i + 1 >= chars.len() || chars[i + 1] == ' ' || chars[i + 1] == '"'
+                || chars[i + 1] == '\'' || chars[i + 1] == '\n')
+        {
+            if i + 1 < chars.len() && chars[i + 1] == ' ' {
+                i += 1;
+            }
+            let trimmed = current.trim().to_string();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed);
+            }
+            current.clear();
+        }
+        i += 1;
+    }
+    if !current.trim().is_empty() {
+        sentences.push(current.trim().to_string());
+    }
+
+    sentences
+}
+
+/// DAC decode: convert codebook indices to audio samples.
+fn dac_decode(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
+    let t_len = all_codes.len();
+
+    // Build codes array: [1, 10, T] flattened row-major
+    let mut codes_raw: Vec<i64> = vec![0; NUM_CODEBOOKS * t_len];
+    for t in 0..t_len {
+        for cb in 0..NUM_CODEBOOKS {
+            codes_raw[cb * t_len + t] = all_codes[t][cb];
+        }
+    }
+
+    // Codebook lookup
+    let sem_cb = codec.load_flat("quantizer.semantic_quantizer.quantizers.0.codebook.weight");
+    let sem_cb_data = sem_cb.0;
+    let sem_codebook_size = 4096usize;
+    let codebook_dim = 8usize;
+    let out_dim = 1024usize;
+
+    let sem_indices: Vec<i64> = (0..t_len)
+        .map(|t| codes_raw[0 * t_len + t].min((sem_codebook_size - 1) as i64))
+        .collect();
+    let sem_embed = codebook_lookup(&sem_indices, &sem_cb_data, sem_codebook_size, codebook_dim);
+
+    let (sem_out_w, _, _, _) = codec.load_3d("quantizer.semantic_quantizer.quantizers.0.out_proj.weight");
+    let sem_out_b = codec.load_1d("quantizer.semantic_quantizer.quantizers.0.out_proj.bias");
+    let z_q_semantic = out_proj_conv1d(&sem_embed, &sem_out_w, &sem_out_b, out_dim, codebook_dim);
+
+    let res_codebook_size = 1024usize;
+    let mut z_q_residual = Tensor3D::zeros(1, out_dim, t_len);
+    for cb in 0..9 {
+        let cb_name = format!("quantizer.quantizer.quantizers.{}.codebook.weight", cb);
+        let cb_data = codec.load_flat(&cb_name).0;
+        let indices: Vec<i64> = (0..t_len)
+            .map(|t| codes_raw[(cb + 1) * t_len + t].min((res_codebook_size - 1) as i64))
+            .collect();
+        let embed = codebook_lookup(&indices, &cb_data, res_codebook_size, codebook_dim);
+        let out_w_name = format!("quantizer.quantizer.quantizers.{}.out_proj.weight", cb);
+        let out_b_name = format!("quantizer.quantizer.quantizers.{}.out_proj.bias", cb);
+        let (out_w, _, _, _) = codec.load_3d(&out_w_name);
+        let out_b = codec.load_1d(&out_b_name);
+        let z_q_i = out_proj_conv1d(&embed, &out_w, &out_b, out_dim, codebook_dim);
+        for i in 0..z_q_residual.data.len() {
+            z_q_residual.data[i] += z_q_i.data[i];
+        }
+    }
+    let z_q = tensor_add(&z_q_semantic, &z_q_residual);
+
+    // Post-module transformer
+    let z_q = quantizer_post_module_transformer(&z_q, &codec, "quantizer.post_module", 1024, 16, 8);
+
+    // Quantizer upsample
+    let z_q = quantizer_upsample(&z_q, &codec, 1024);
+
+    // Decoder
+    let (w0, _, _, _) = codec.load_3d("decoder.model.0.conv.weight");
+    let b0 = codec.load_1d("decoder.model.0.conv.bias");
+    let mut dx = causal_conv1d(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1);
+
+    let block_configs: [(usize, usize, usize); 4] = [
+        (1536, 768, 8),
+        (768, 384, 8),
+        (384, 192, 4),
+        (192, 96, 2),
+    ];
+    for (i, (in_dim, out_dim_b, stride)) in block_configs.iter().enumerate() {
+        dx = decoder_block(&dx, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride);
+    }
+
+    // Final Snake + Conv + Tanh
+    let alpha_final = codec.load_1d("decoder.model.5.alpha");
+    dx = snake_activation(&dx, &alpha_final);
+    let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
+    let bf = codec.load_1d("decoder.model.6.conv.bias");
+    dx = causal_conv1d(&dx, &wf, &bf, 1, 96, 7, 1, 1, 1);
+    dx = tanh_activation(&dx);
+
+    dx.data
+}
+
 fn run_generate(config: &GenerateConfig) {
     println!("=== Generate Mode: End-to-end text-to-speech ===\n");
     let total_start = Instant::now();
@@ -6050,12 +6631,6 @@ fn run_generate(config: &GenerateConfig) {
     // ========== STEP 1: TOKENIZER ==========
     println!("Step 1: Loading tokenizer...");
     let tokenizer = FishTokenizerRust::load(&config.checkpoint_dir);
-
-    // Encode text
-    let text_tokens = tokenizer.encode(&config.text);
-    println!("  Text: \"{}\"", config.text);
-    println!("  Tokens: {:?}", text_tokens);
-    println!("  Token count: {}", text_tokens.len());
 
     // ========== STEP 2: LOAD REFERENCE CODES ==========
     println!("\nStep 2: Loading reference codes...");
@@ -6071,69 +6646,15 @@ fn run_generate(config: &GenerateConfig) {
     let ref_t_len = ref_shape[1];
     let ref_codes_raw: Vec<i64> = ref_codes_nd.into_raw_vec();
 
-    // ========== STEP 3: BUILD PROMPT ==========
-    println!("\nStep 3: Building prompt...");
-
-    // Prompt format:
-    // <|interleave|> <|speaker:0|>(as text tokens) [ref semantic tokens] <|im_end|> <|speaker:0|>(as text tokens) [text tokens]
-    //
-    // Note: <|speaker:0|> is not a special token, so it's tokenized as regular text
-    let speaker_tokens = tokenizer.encode("<|speaker:0|>");
-    println!("  Speaker tokens: {:?}", speaker_tokens);
-
-    let mut prompt_row0: Vec<i64> = Vec::new();
-
-    // <|interleave|>
-    prompt_row0.push(tokenizer.interleave_id as i64);
-
-    // <|speaker:0|> (for reference)
-    for &t in &speaker_tokens {
-        prompt_row0.push(t as i64);
+    // ========== STEP 2.5: CHUNK TEXT ==========
+    let chunks = chunk_text(&config.text);
+    println!("\nText chunked into {} sentence(s):", chunks.len());
+    for (i, c) in chunks.iter().enumerate() {
+        println!("  [{}]: \"{}\"", i, c);
     }
 
-    let vq_start = prompt_row0.len(); // where VQ tokens begin
-
-    // Reference semantic tokens (row 0 of reference codes + semantic_begin_id)
-    for t in 0..ref_t_len {
-        let code_val = ref_codes_raw[0 * ref_t_len + t]; // row 0, col t
-        prompt_row0.push(code_val + SEMANTIC_BEGIN_ID);
-    }
-
-    let vq_end = prompt_row0.len(); // where VQ tokens end
-
-    // <|im_end|>
-    prompt_row0.push(tokenizer.im_end_id as i64);
-
-    // <|speaker:0|> (for generation text)
-    for &t in &speaker_tokens {
-        prompt_row0.push(t as i64);
-    }
-
-    // Text tokens
-    for &t in &text_tokens {
-        prompt_row0.push(t as i64);
-    }
-
-    let prompt_len = prompt_row0.len();
-    println!("  Prompt length: {} tokens", prompt_len);
-    println!("  VQ range: {}..{} ({} tokens)", vq_start, vq_end, vq_end - vq_start);
-
-    // Build multi-codebook prompt: [11, prompt_len]
-    // Row 0: token IDs
-    // Rows 1-10: codebook indices at VQ positions, 0 elsewhere
-    let mut prompt_multi: Vec<Vec<i64>> = vec![vec![0i64; prompt_len]; NUM_CODEBOOKS + 1];
-    for t in 0..prompt_len {
-        prompt_multi[0][t] = prompt_row0[t];
-    }
-    for cb in 0..NUM_CODEBOOKS {
-        for t_offset in 0..ref_t_len {
-            let pos = vq_start + t_offset;
-            prompt_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
-        }
-    }
-
-    // ========== STEP 4: INITIALIZE GPU & LOAD WEIGHTS ==========
-    println!("\nStep 4: Initializing GPU and loading weights...");
+    // ========== STEP 3: INITIALIZE GPU & LOAD WEIGHTS ==========
+    println!("\nStep 3: Initializing GPU and loading weights...");
     let gpu_init_start = Instant::now();
     let gpu = GpuContext::new();
     println!("  GPU initialized in {:.1}ms", gpu_init_start.elapsed().as_secs_f64() * 1000.0);
@@ -6221,427 +6742,744 @@ fn run_generate(config: &GenerateConfig) {
     let total_weight_ms = gpu_init_start.elapsed().as_secs_f64() * 1000.0;
     println!("  Total weight loading: {:.1}ms", total_weight_ms);
 
-    // ========== STEP 5: EMBEDDING (PREFILL) ==========
-    println!("\nStep 5: Computing embeddings for prompt...");
-
+    // Pre-allocate scratch buffers (reused across all chunks, layers, and tokens)
+    let slow_scratch = SlowDecodeScratch::new(&gpu);
+    let fast_scratch = FastDecodeScratch::new(&gpu);
+    let fast_freqs_cis = precompute_freqs_cis(NUM_CODEBOOKS, FAST_HEAD_DIM, ROPE_BASE);
     let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
+    let speaker_tokens = tokenizer.encode("<|speaker:0|>");
 
-    // Build x: [prompt_len, DIM]
-    let mut x = Array2::<f32>::zeros((prompt_len, DIM));
-    for t in 0..prompt_len {
-        let token_id = prompt_multi[0][t] as usize;
-        assert!(token_id < embeddings.nrows(), "token_id {} out of range", token_id);
+    // Load codec once for DAC decode
+    let codec = CodecBin::open(&config.export_dir);
 
-        // Base embedding
-        for d in 0..DIM {
-            x[[t, d]] = embeddings[[token_id, d]];
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
+    let mut all_audio: Vec<f32> = Vec::new();
+    let mut total_tokens = 0usize;
+    let silence_gap_samples = (0.3 * 44100.0) as usize; // 0.3s silence between chunks
+
+    // ========== STEP 4A: REFERENCE PREFIX (once, reused for all chunks) ==========
+    println!("\nStep 4A: Building reference prefix...");
+
+    // Reference prefix: [interleave] [speaker:0] [220 ref codes] [im_end] [speaker:0]
+    let mut ref_prefix_row0: Vec<i64> = Vec::new();
+    ref_prefix_row0.push(tokenizer.interleave_id as i64);
+    for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
+    let vq_start = ref_prefix_row0.len();
+    for t in 0..ref_t_len {
+        ref_prefix_row0.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
+    }
+    let vq_end = ref_prefix_row0.len();
+    ref_prefix_row0.push(tokenizer.im_end_id as i64);
+    for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
+    let ref_prefix_len = ref_prefix_row0.len();
+    println!("  Reference prefix: {} tokens (vq range {}..{})", ref_prefix_len, vq_start, vq_end);
+
+    // Multi-codebook version for the reference prefix
+    let mut ref_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; ref_prefix_len]; NUM_CODEBOOKS + 1];
+    for t in 0..ref_prefix_len { ref_prefix_multi[0][t] = ref_prefix_row0[t]; }
+    for cb in 0..NUM_CODEBOOKS {
+        for t_offset in 0..ref_t_len {
+            let pos = vq_start + t_offset;
+            ref_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
         }
+    }
 
-        // Check if this is a semantic token position
+    // Compute embeddings for reference prefix (includes codebook embeddings for semantic tokens)
+    let mut x_ref = Array2::<f32>::zeros((ref_prefix_len, DIM));
+    for t in 0..ref_prefix_len {
+        let token_id = ref_prefix_multi[0][t] as usize;
+        for d in 0..DIM {
+            x_ref[[t, d]] = embeddings[[token_id, d]];
+        }
         let is_semantic = token_id >= tokenizer.semantic_begin_id
             && token_id <= (tokenizer.semantic_begin_id + 4095);
-
         if is_semantic {
-            // Add codebook embeddings: sum over all codebooks
             let mut vq_sum = vec![0.0f32; DIM];
             for cb in 0..NUM_CODEBOOKS {
-                let cb_token = prompt_multi[cb + 1][t] as usize;
+                let cb_token = ref_prefix_multi[cb + 1][t] as usize;
                 let emb_row = cb * CODEBOOK_SIZE + cb_token;
-                assert!(emb_row < codebook_embeddings_2d.nrows(),
-                    "codebook embedding row {} out of range (max {})",
-                    emb_row, codebook_embeddings_2d.nrows());
                 for d in 0..DIM {
                     vq_sum[d] += codebook_embeddings_2d[[emb_row, d]];
                 }
             }
-
-            // Add VQ embeddings to base embedding, then scale
             for d in 0..DIM {
-                x[[t, d]] = (x[[t, d]] + vq_sum[d]) * scale_factor;
+                x_ref[[t, d]] = (x_ref[[t, d]] + vq_sum[d]) * scale_factor;
             }
         }
     }
-    // Keep codebook_embeddings_2d alive for decode steps
 
-    println!("  Embeddings computed. Shape: [{}, {}]", x.nrows(), x.ncols());
-    println!("  Sample: [{:.4}, {:.4}, {:.4}, {:.4}]", x[[0,0]], x[[0,1]], x[[0,2]], x[[0,3]]);
+    // Compute freqs_cis with global max_seq_len (large enough for any chunk)
+    let max_text_len = 50; // generous upper bound for text tokens per chunk
+    let global_max_seq = ref_prefix_len + max_text_len + config.max_tokens + 10;
+    let freqs_cis = precompute_freqs_cis(global_max_seq, HEAD_DIM, ROPE_BASE);
 
-    // ========== STEP 6: PREFILL (28 layers) ==========
-    println!("\nStep 6: Prefill ({} tokens through {} layers)...", prompt_len, N_LAYERS);
+    // Allocate KV caches once with global max size
+    let mut slow_kv_caches: Vec<GpuSlowKvCache> = (0..N_LAYERS)
+        .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
+        .collect();
 
-    let max_seq_len = prompt_len + config.max_tokens + 10;
-    let freqs_cis = precompute_freqs_cis(max_seq_len, HEAD_DIM, ROPE_BASE);
-
-    // Extract freqs for the prompt positions
-    let prompt_freqs: Vec<f32> = freqs_cis
-        .slice(s![0..prompt_len, .., ..])
+    // Prefill reference prefix through 28 layers
+    let ref_prefill_start = Instant::now();
+    let ref_freqs: Vec<f32> = freqs_cis
+        .slice(s![0..ref_prefix_len, .., ..])
         .iter()
         .cloned()
         .collect();
-    let prompt_freqs_gpu = gpu.upload_f32(&prompt_freqs);
+    let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
 
-    // Initialize GPU-resident KV caches for all slow layers
-    let mut slow_kv_caches: Vec<GpuSlowKvCache> = (0..N_LAYERS)
-        .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, max_seq_len, HEAD_DIM))
-        .collect();
-
-    let prefill_start = Instant::now();
+    let mut x_ref_out = x_ref;
     for layer_idx in 0..N_LAYERS {
-        x = prefill_slow_layer_gpu(
+        x_ref_out = prefill_slow_layer_gpu(
             &gpu,
-            &x,
+            &x_ref_out,
             &gpu_layers[layer_idx],
-            &freqs_cis.slice(s![0..prompt_len, .., ..]).to_owned(),
-            &prompt_freqs_gpu,
+            &freqs_cis.slice(s![0..ref_prefix_len, .., ..]).to_owned(),
+            &ref_freqs_gpu,
             &mut slow_kv_caches[layer_idx],
         );
-        if layer_idx % 7 == 0 || layer_idx == N_LAYERS - 1 {
-            println!("  Layer {} done", layer_idx);
-        }
     }
-    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-    println!("  Prefill completed in {:.0}ms ({:.0}ms/layer)", prefill_ms, prefill_ms / N_LAYERS as f64);
+    let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
+    println!("  Reference prefill: {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
 
-    // Get the last hidden state (pre-norm) for the first generation step
-    let mut last_hidden: Vec<f32> = x.row(prompt_len - 1).to_vec();
+    // Snapshot KV caches (reference prefix is now stored in all 28 layers)
+    let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
+    println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
 
-    // Compute logits from the last position to get the first generated token
-    let hidden_buf = gpu.upload_f32(&last_hidden);
-    let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
-    gpu.gpu_rms_norm(&hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
-    let hidden_normed = gpu.read_f32(&normed_buf, DIM);
-    let logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
+    // ========== STEP 4B: GENERATE EACH CHUNK ==========
+    for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
+        println!("\n========== Chunk {}/{}: \"{}\" ==========", chunk_idx + 1, chunks.len(), chunk_text);
+        let chunk_start = Instant::now();
 
-    // ========== STEP 7: AUTOREGRESSIVE GENERATION ==========
-    println!("\nStep 7: Autoregressive generation (max {} tokens)...", config.max_tokens);
+        // Restore KV caches from snapshot (reset to reference prefix state)
+        restore_kv_caches(&mut slow_kv_caches, &kv_snapshot);
 
-    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
-    let fast_freqs_cis = precompute_freqs_cis(NUM_CODEBOOKS, FAST_HEAD_DIM, ROPE_BASE);
+        // Encode text tokens for this chunk
+        let text_tokens = tokenizer.encode(chunk_text);
+        let text_len = text_tokens.len();
+        println!("  Text tokens: {} tokens", text_len);
 
-    let mut all_codes: Vec<Vec<i64>> = Vec::new(); // each entry is [10] codebook indices
-
-    // Pre-allocate scratch buffers for slow and fast AR decode (reused across all layers and tokens)
-    let slow_scratch = SlowDecodeScratch::new(&gpu);
-    let fast_scratch = FastDecodeScratch::new(&gpu);
-
-    let mut current_logits = logits;
-    let mut current_pos = prompt_len; // next position to write
-
-    let gen_start = Instant::now();
-    let mut tokens_generated = 0usize;
-    let mut total_slow_ar_ms = 0.0f64;
-    let mut total_fast_ar_ms = 0.0f64;
-
-    for step in 0..config.max_tokens {
-        let token_start = Instant::now();
-
-        // Sample from slow AR logits
-        let semantic_token = sample_logits(
-            &current_logits,
-            config.temperature,
-            config.top_k,
-            config.top_p,
-            &mut rng,
-        );
-
-        // Check stopping condition
-        if semantic_token == tokenizer.im_end_id {
-            println!("  Step {}: <im_end> reached. Stopping.", step);
-            break;
+        // Compute embeddings for ONLY the text tokens (plain vocab lookup, no codebook embeddings)
+        let mut x_text = Array2::<f32>::zeros((text_len, DIM));
+        for (t, &token_id) in text_tokens.iter().enumerate() {
+            for d in 0..DIM {
+                x_text[[t, d]] = embeddings[[token_id as usize, d]];
+            }
         }
 
-        tokens_generated += 1;
+        // Slice freqs_cis for text token positions [ref_prefix_len .. ref_prefix_len + text_len]
+        let text_freqs: Vec<f32> = freqs_cis
+            .slice(s![ref_prefix_len..ref_prefix_len + text_len, .., ..])
+            .iter()
+            .cloned()
+            .collect();
+        let text_freqs_gpu = gpu.upload_f32(&text_freqs);
 
-        // Fast AR: generate 10 codebook indices
-        let codebook_0 = if semantic_token >= tokenizer.semantic_begin_id
-            && semantic_token <= tokenizer.semantic_begin_id + 4095
-        {
-            (semantic_token - tokenizer.semantic_begin_id) as i64
-        } else {
-            0i64
-        };
-
-        // Initialize fast KV caches
-        let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
-
-        let fast_ar_start = Instant::now();
-
-        // Step 0: Feed slow hidden into fast AR
-        // last_hidden is the pre-norm hidden state from the slow AR
-        // (fast_project_in is Identity since fast_dim == dim)
-        let mut fast_h = last_hidden.clone();
-
-        for layer_idx in 0..N_FAST_LAYERS {
-            let freq_slice: Vec<f32> = fast_freqs_cis
-                .slice(s![0..1, .., ..])
-                .iter()
-                .cloned()
-                .collect();
-            fast_h = run_fast_layer_step_gpu(
+        // Prefill text tokens through 28 layers using prefill_slow_layer_gpu_with_cache
+        // (reads full K/V from cache for attention, uses gqa_causal_attention_with_offset internally)
+        let text_prefill_start = Instant::now();
+        for layer_idx in 0..N_LAYERS {
+            x_text = prefill_slow_layer_gpu_with_cache(
                 &gpu,
-                &fast_h,
-                &fast_gpu_layers[layer_idx],
-                &freq_slice,
-                &mut fast_kv_caches[layer_idx],
-                0,
-                &fast_scratch,
-                layer_idx, step,
+                &x_text,
+                &gpu_layers[layer_idx],
+                &text_freqs_gpu,
+                &mut slow_kv_caches[layer_idx],
             );
         }
+        let _text_prefill_ms = text_prefill_start.elapsed().as_secs_f64() * 1000.0;
+        let restore_and_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+        println!("  Restore + text prefill: {:.0}ms ({} text tokens)", restore_and_prefill_ms, text_len);
 
-        let mut codebook_indices: Vec<i64> = vec![codebook_0];
+        // Initial logits from last hidden state of x_text
+        let prompt_len = ref_prefix_len + text_len;
+        let mut last_hidden: Vec<f32> = x_text.row(text_len - 1).to_vec();
+        let hidden_buf = gpu.upload_f32(&last_hidden);
+        let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+        gpu.gpu_rms_norm(&hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+        let hidden_normed = gpu.read_f32(&normed_buf, DIM);
+        let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
 
-        // Steps 1-9
-        for codebook_idx in 1..NUM_CODEBOOKS {
-            let prev_token = codebook_indices.last().unwrap().clone() as usize;
+        // Autoregressive generation
+        // Suppress <|im_end|> until we've generated enough tokens for the text.
+        // Speech-to-text ratio is ~4-6x, so min_tokens = text_tokens * 4.
+        let min_tokens = text_tokens.len() * 4;
+        let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
+        let mut current_pos = prompt_len;
+        let mut last_semantic: usize = 0;
+        let mut repeat_count: usize = 0;
+        const MAX_REPEAT: usize = 20; // bail out if same token repeats 20x
 
-            // Embed previous codebook token
-            let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
-            let mut fast_h = emb;
-
-            let freq_slice: Vec<f32> = fast_freqs_cis
-                .slice(s![codebook_idx..codebook_idx + 1, .., ..])
-                .iter()
-                .cloned()
-                .collect();
-
-            for layer_idx in 0..N_FAST_LAYERS {
-                fast_h = run_fast_layer_step_gpu(
-                    &gpu,
-                    &fast_h,
-                    &fast_gpu_layers[layer_idx],
-                    &freq_slice,
-                    &mut fast_kv_caches[layer_idx],
-                    codebook_idx,
-                    &fast_scratch,
-                    layer_idx, step,
-                );
+        let gen_start = Instant::now();
+        for step in 0..config.max_tokens {
+            // Suppress im_end before min_tokens by setting its logit to -inf
+            if step < min_tokens {
+                current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
             }
 
-            // Final norm + output projection
-            let h_buf = gpu.upload_f32(&fast_h);
-            let h_normed_buf = gpu.alloc_buffer((FAST_DIM * 4) as u64);
-            gpu.gpu_rms_norm(&h_buf, &fast_norm_w_buf, &h_normed_buf, 1, FAST_DIM as u32, NORM_EPS);
-            let h_normed = gpu.read_f32(&h_normed_buf, FAST_DIM);
-
-            let fast_logits = gpu.matvec_f32(&fast_output_buf, &h_normed, CODEBOOK_SIZE, FAST_DIM);
-
-            // Sample from first 1024 logits
-            let short_logits = &fast_logits[..1024];
-            let token = sample_logits(
-                short_logits,
+            let semantic_token = sample_logits(
+                &current_logits,
                 config.temperature,
                 config.top_k,
                 config.top_p,
                 &mut rng,
             );
-            codebook_indices.push(token as i64);
-        }
 
-        let fast_ar_ms = fast_ar_start.elapsed().as_secs_f64() * 1000.0;
-        total_fast_ar_ms += fast_ar_ms;
+            if semantic_token == tokenizer.im_end_id {
+                println!("  Step {}: <im_end> (min_tokens={}). {} tokens generated.", step, min_tokens, step);
+                break;
+            }
 
-        all_codes.push(codebook_indices.clone());
+            // Repetition bailout
+            if semantic_token == last_semantic {
+                repeat_count += 1;
+                if repeat_count >= MAX_REPEAT {
+                    println!("  Step {}: repetition bailout (token {} repeated {}x). Stopping.", step, semantic_token, repeat_count);
+                    break;
+                }
+            } else {
+                repeat_count = 0;
+                last_semantic = semantic_token;
+            }
 
-        if step < 5 || step % 20 == 0 {
-            println!(
-                "  Step {}: semantic_token={} codebooks={:?}",
-                step, semantic_token, codebook_indices
-            );
-        }
+            // Fast AR: generate 10 codebook indices
+            let codebook_0 = if semantic_token >= tokenizer.semantic_begin_id
+                && semantic_token <= tokenizer.semantic_begin_id + 4095
+            {
+                (semantic_token - tokenizer.semantic_begin_id) as i64
+            } else {
+                0i64
+            };
 
-        // Prepare for next slow AR step:
-        // Embed the new token (with codebook information)
-        let mut new_embedding = vec![0.0f32; DIM];
+            let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
 
-        // Base embedding from main vocabulary
-        assert!(semantic_token < embeddings.nrows(), "semantic_token {} out of range", semantic_token);
-        for d in 0..DIM {
-            new_embedding[d] = embeddings[[semantic_token, d]];
-        }
+            let mut fast_h = last_hidden.clone();
+            for layer_idx in 0..N_FAST_LAYERS {
+                let freq_slice: Vec<f32> = fast_freqs_cis
+                    .slice(s![0..1, .., ..])
+                    .iter()
+                    .cloned()
+                    .collect();
+                fast_h = run_fast_layer_step_gpu(
+                    &gpu, &fast_h, &fast_gpu_layers[layer_idx], &freq_slice,
+                    &mut fast_kv_caches[layer_idx], 0, &fast_scratch, layer_idx, step,
+                );
+            }
 
-        // Check if this is a semantic token position
-        let is_semantic = semantic_token >= tokenizer.semantic_begin_id
-            && semantic_token <= tokenizer.semantic_begin_id + 4095;
+            let mut codebook_indices: Vec<i64> = vec![codebook_0];
+            for codebook_idx in 1..NUM_CODEBOOKS {
+                let prev_token = *codebook_indices.last().unwrap() as usize;
+                let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
+                let mut fast_h = emb;
+                let freq_slice: Vec<f32> = fast_freqs_cis
+                    .slice(s![codebook_idx..codebook_idx + 1, .., ..])
+                    .iter()
+                    .cloned()
+                    .collect();
+                for layer_idx in 0..N_FAST_LAYERS {
+                    fast_h = run_fast_layer_step_gpu(
+                        &gpu, &fast_h, &fast_gpu_layers[layer_idx], &freq_slice,
+                        &mut fast_kv_caches[layer_idx], codebook_idx, &fast_scratch, layer_idx, step,
+                    );
+                }
+                let h_buf = gpu.upload_f32(&fast_h);
+                let h_normed_buf = gpu.alloc_buffer((FAST_DIM * 4) as u64);
+                gpu.gpu_rms_norm(&h_buf, &fast_norm_w_buf, &h_normed_buf, 1, FAST_DIM as u32, NORM_EPS);
+                let h_normed = gpu.read_f32(&h_normed_buf, FAST_DIM);
+                let fast_logits = gpu.matvec_f32(&fast_output_buf, &h_normed, CODEBOOK_SIZE, FAST_DIM);
+                let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng);
+                codebook_indices.push(token as i64);
+            }
 
-        if is_semantic {
-            // Add codebook embeddings: sum over all codebooks
-            // codebook_embeddings(inp[:, i+1] + i * codebook_size) for i in 0..num_codebooks
-            for cb in 0..NUM_CODEBOOKS {
-                let cb_token = codebook_indices[cb] as usize;
-                let emb_row = cb * CODEBOOK_SIZE + cb_token;
+            chunk_codes.push(codebook_indices.clone());
+
+            if step < 3 || step % 20 == 0 {
+                println!("  Step {}: semantic={} cb={:?}", step, semantic_token, codebook_indices);
+            }
+
+            // Prepare next slow AR step
+            let mut new_embedding = vec![0.0f32; DIM];
+            for d in 0..DIM {
+                new_embedding[d] = embeddings[[semantic_token, d]];
+            }
+            let is_semantic = semantic_token >= tokenizer.semantic_begin_id
+                && semantic_token <= tokenizer.semantic_begin_id + 4095;
+            if is_semantic {
+                for cb in 0..NUM_CODEBOOKS {
+                    let cb_token = codebook_indices[cb] as usize;
+                    let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                    for d in 0..DIM {
+                        new_embedding[d] += codebook_embeddings_2d[[emb_row, d]];
+                    }
+                }
                 for d in 0..DIM {
-                    new_embedding[d] += codebook_embeddings_2d[[emb_row, d]];
+                    new_embedding[d] *= scale_factor;
                 }
             }
-            // Scale by 1/sqrt(num_codebooks + 1) for scale_codebook_embeddings=true
-            for d in 0..DIM {
-                new_embedding[d] *= scale_factor;
+
+            let freqs_at_pos: Vec<f32> = freqs_cis
+                .slice(s![current_pos..current_pos + 1, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+            let mut h = new_embedding;
+            for layer_idx in 0..N_LAYERS {
+                h = run_slow_layer_step_gpu(
+                    &gpu, &h, &gpu_layers[layer_idx], &freqs_at_pos,
+                    &mut slow_kv_caches[layer_idx], &slow_scratch, layer_idx, step,
+                );
             }
+            last_hidden = h;
+
+            let h_buf = gpu.upload_f32(&last_hidden);
+            let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+            gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+            let h_normed = gpu.read_f32(&normed_buf, DIM);
+            current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+
+            current_pos += 1;
         }
 
-        // Run the new token through 28 slow AR layers (single token decode with KV cache)
-        let slow_ar_start = Instant::now();
+        let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
+        let chunk_tokens = chunk_codes.len();
+        total_tokens += chunk_tokens;
+        println!("  Decode: {} tokens in {:.0}ms ({:.0}ms/tok)", chunk_tokens, gen_ms,
+            if chunk_tokens > 0 { gen_ms / chunk_tokens as f64 } else { 0.0 });
 
-        let freqs_at_pos: Vec<f32> = freqs_cis
-            .slice(s![current_pos..current_pos + 1, .., ..])
-            .iter()
-            .cloned()
-            .collect();
+        if chunk_codes.is_empty() {
+            println!("  WARNING: No codes generated for this chunk!");
+        } else {
+            // DAC decode this chunk
+            let dac_start = Instant::now();
+            let chunk_audio = dac_decode(&chunk_codes, &codec);
+            let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
+            println!("  DAC: {:.0}ms -> {} samples ({:.1}s)", dac_ms, chunk_audio.len(),
+                chunk_audio.len() as f64 / 44100.0);
 
-        let mut h = new_embedding;
-        for layer_idx in 0..N_LAYERS {
-            h = run_slow_layer_step_gpu(
-                &gpu,
-                &h,
-                &gpu_layers[layer_idx],
-                &freqs_at_pos,
-                &mut slow_kv_caches[layer_idx],
-                &slow_scratch,
-                layer_idx,
-                step,
-            );
-        }
-
-        last_hidden = h;
-
-        // Compute logits for next step
-        let h_buf = gpu.upload_f32(&last_hidden);
-        let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
-        gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
-        let h_normed = gpu.read_f32(&normed_buf, DIM);
-        current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
-
-        let slow_ar_ms = slow_ar_start.elapsed().as_secs_f64() * 1000.0;
-        total_slow_ar_ms += slow_ar_ms;
-
-        let token_ms = token_start.elapsed().as_secs_f64() * 1000.0;
-        if step < 5 || step % 20 == 0 {
-            println!(
-                "    timing: slow_ar={:.0}ms fast_ar={:.0}ms total={:.0}ms",
-                slow_ar_ms, fast_ar_ms, token_ms
-            );
-        }
-
-        current_pos += 1;
-    }
-
-    let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
-    println!("\n  Generated {} tokens in {:.0}ms ({:.0}ms/token)",
-        tokens_generated, gen_ms, if tokens_generated > 0 { gen_ms / tokens_generated as f64 } else { 0.0 });
-    if tokens_generated > 0 {
-        println!("    avg slow_ar={:.0}ms/token  avg fast_ar={:.0}ms/token",
-            total_slow_ar_ms / tokens_generated as f64,
-            total_fast_ar_ms / tokens_generated as f64);
-    }
-
-    if all_codes.is_empty() {
-        println!("  No codes generated! Cannot produce audio.");
-        return;
-    }
-
-    // ========== STEP 8: DAC DECODE ==========
-    println!("\nStep 8: DAC decode ({} frames, {} codebooks)...", all_codes.len(), NUM_CODEBOOKS);
-
-    let codec = CodecBin::open(&config.export_dir);
-    let t_len = all_codes.len();
-
-    // Build codes array: [1, 10, T] flattened row-major
-    let mut codes_raw: Vec<i64> = vec![0; NUM_CODEBOOKS * t_len];
-    for t in 0..t_len {
-        for cb in 0..NUM_CODEBOOKS {
-            codes_raw[cb * t_len + t] = all_codes[t][cb];
+            // Insert silence gap between chunks
+            if chunk_idx > 0 {
+                all_audio.extend(std::iter::repeat(0.0f32).take(silence_gap_samples));
+            }
+            all_audio.extend(&chunk_audio);
         }
     }
 
-    // Step 8a: Codebook lookup
-    println!("  8a: Codebook lookup...");
-    let sem_cb = codec.load_flat("quantizer.semantic_quantizer.quantizers.0.codebook.weight");
-    let sem_cb_data = sem_cb.0;
-    let sem_codebook_size = 4096usize;
-    let codebook_dim = 8usize;
-    let out_dim = 1024usize;
-
-    let sem_indices: Vec<i64> = (0..t_len)
-        .map(|t| codes_raw[0 * t_len + t].min((sem_codebook_size - 1) as i64))
-        .collect();
-    let sem_embed = codebook_lookup(&sem_indices, &sem_cb_data, sem_codebook_size, codebook_dim);
-
-    let (sem_out_w, _, _, _) = codec.load_3d("quantizer.semantic_quantizer.quantizers.0.out_proj.weight");
-    let sem_out_b = codec.load_1d("quantizer.semantic_quantizer.quantizers.0.out_proj.bias");
-    let z_q_semantic = out_proj_conv1d(&sem_embed, &sem_out_w, &sem_out_b, out_dim, codebook_dim);
-
-    let res_codebook_size = 1024usize;
-    let mut z_q_residual = Tensor3D::zeros(1, out_dim, t_len);
-    for cb in 0..9 {
-        let cb_name = format!("quantizer.quantizer.quantizers.{}.codebook.weight", cb);
-        let cb_data = codec.load_flat(&cb_name).0;
-        let indices: Vec<i64> = (0..t_len)
-            .map(|t| codes_raw[(cb + 1) * t_len + t].min((res_codebook_size - 1) as i64))
-            .collect();
-        let embed = codebook_lookup(&indices, &cb_data, res_codebook_size, codebook_dim);
-        let out_w_name = format!("quantizer.quantizer.quantizers.{}.out_proj.weight", cb);
-        let out_b_name = format!("quantizer.quantizer.quantizers.{}.out_proj.bias", cb);
-        let (out_w, _, _, _) = codec.load_3d(&out_w_name);
-        let out_b = codec.load_1d(&out_b_name);
-        let z_q_i = out_proj_conv1d(&embed, &out_w, &out_b, out_dim, codebook_dim);
-        for i in 0..z_q_residual.data.len() {
-            z_q_residual.data[i] += z_q_i.data[i];
-        }
-    }
-    let z_q = tensor_add(&z_q_semantic, &z_q_residual);
-    println!("  z_q shape: [1, {}, {}]", z_q.d1, z_q.d2);
-
-    // Step 8b: Post-module transformer
-    println!("  8b: Post-module transformer...");
-    let z_q = quantizer_post_module_transformer(&z_q, &codec, "quantizer.post_module", 1024, 16, 8);
-
-    // Step 8c: Quantizer upsample
-    println!("  8c: Quantizer upsample...");
-    let z_q = quantizer_upsample(&z_q, &codec, 1024);
-    println!("  After upsample: [1, {}, {}]", z_q.d1, z_q.d2);
-
-    // Step 8d: Decoder
-    println!("  8d: Decoder...");
-    let (w0, _, _, _) = codec.load_3d("decoder.model.0.conv.weight");
-    let b0 = codec.load_1d("decoder.model.0.conv.bias");
-    let mut dx = causal_conv1d(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1);
-
-    let block_configs: [(usize, usize, usize); 4] = [
-        (1536, 768, 8),
-        (768, 384, 8),
-        (384, 192, 4),
-        (192, 96, 2),
-    ];
-    for (i, (in_dim, out_dim_b, stride)) in block_configs.iter().enumerate() {
-        println!("    Block {} ({} -> {}, stride={})", i, in_dim, out_dim_b, stride);
-        dx = decoder_block(&dx, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride);
-    }
-
-    // Final Snake + Conv + Tanh
-    let alpha_final = codec.load_1d("decoder.model.5.alpha");
-    dx = snake_activation(&dx, &alpha_final);
-    let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
-    let bf = codec.load_1d("decoder.model.6.conv.bias");
-    dx = causal_conv1d(&dx, &wf, &bf, 1, 96, 7, 1, 1, 1);
-    dx = tanh_activation(&dx);
-
-    let audio: Vec<f32> = dx.data.clone();
-    println!("  Audio: {} samples ({:.1}s @ 44100 Hz)", audio.len(), audio.len() as f64 / 44100.0);
-
-    // ========== STEP 9: WRITE WAV ==========
-    println!("\nStep 9: Writing WAV...");
-    write_wav(&config.output, &audio, 44100);
+    // ========== STEP 5: WRITE WAV ==========
+    println!("\nStep 5: Writing WAV...");
+    write_wav(&config.output, &all_audio, 44100);
     println!("  Saved to {}", config.output.display());
 
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     println!("\n=== Generation complete in {:.1}s ===", total_ms / 1000.0);
-    println!("  {} tokens generated", tokens_generated);
-    println!("  {:.1}ms/token (slow AR)", if tokens_generated > 0 { gen_ms / tokens_generated as f64 } else { 0.0 });
-    println!("  {} audio samples ({:.1}s)", audio.len(), audio.len() as f64 / 44100.0);
+    println!("  {} chunks, {} total tokens", chunks.len(), total_tokens);
+    println!("  {} audio samples ({:.1}s)", all_audio.len(), all_audio.len() as f64 / 44100.0);
 }
 
 // =====================================================================
+// =====================================================================
+// test: attention with offset equivalence
+// =====================================================================
+
+fn test_attention_offset_equivalence() {
+    use rand::rngs::StdRng;
+
+    let seq_len = 10;
+    let n_head = 2;
+    let n_kv_head = 2;
+    let head_dim = 4;
+    let q_offset = 7;
+    let q_tail_len = seq_len - q_offset; // 3
+
+    let mut rng = StdRng::seed_from_u64(42);
+
+    // Create random Q, K, V with shape [seq_len, n_head, head_dim]
+    let q = Array3::<f32>::from_shape_fn((seq_len, n_head, head_dim), |_| rng.gen::<f32>() - 0.5);
+    let k = Array3::<f32>::from_shape_fn((seq_len, n_kv_head, head_dim), |_| rng.gen::<f32>() - 0.5);
+    let v = Array3::<f32>::from_shape_fn((seq_len, n_kv_head, head_dim), |_| rng.gen::<f32>() - 0.5);
+
+    // Full attention: [seq_len, n_head * head_dim]
+    let full_result = gqa_causal_attention(&q, &k, &v, n_head, n_kv_head, head_dim);
+
+    // Extract Q[q_offset..seq_len] — the last q_tail_len rows
+    let q_tail = q.slice(s![q_offset..seq_len, .., ..]).to_owned();
+
+    // Offset attention: Q has only q_tail_len rows, K/V have all seq_len rows
+    let offset_result = gqa_causal_attention_with_offset(
+        &q_tail, &k, &v, n_head, n_kv_head, head_dim, q_offset,
+    );
+
+    // Compare: full_result[q_offset..seq_len, :] should match offset_result
+    let full_tail = full_result.slice(s![q_offset..seq_len, ..]);
+
+    let mut max_diff = 0.0f32;
+    for qi in 0..q_tail_len {
+        for col in 0..(n_head * head_dim) {
+            let diff = (full_tail[[qi, col]] - offset_result[[qi, col]]).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+        }
+    }
+
+    let tolerance = 1e-6;
+    if max_diff < tolerance {
+        println!(
+            "PASS — test_attention_offset_equivalence (max diff: {:.2e}, tol: {:.2e})",
+            max_diff, tolerance,
+        );
+    } else {
+        println!(
+            "FAIL — test_attention_offset_equivalence (max diff: {:.2e}, tol: {:.2e})",
+            max_diff, tolerance,
+        );
+        println!("  Full result tail (rows {}..{}):", q_offset, seq_len);
+        for qi in 0..q_tail_len {
+            let row: Vec<f32> = (0..n_head * head_dim)
+                .map(|c| full_tail[[qi, c]])
+                .collect();
+            println!("    row {}: {:?}", qi, row);
+        }
+        println!("  Offset result:");
+        for qi in 0..q_tail_len {
+            let row: Vec<f32> = (0..n_head * head_dim)
+                .map(|c| offset_result[[qi, c]])
+                .collect();
+            println!("    row {}: {:?}", qi, row);
+        }
+        std::process::exit(1);
+    }
+}
+
+/// Smoketest: verify that split prefill (prefix + text via with_cache) matches
+/// a single full prefill over the concatenated tokens.
+fn test_prefill_cache(export_dir: &PathBuf) {
+    println!("=== test-prefill-cache: split vs full prefill equivalence ===\n");
+
+    let gpu = GpuContext::new();
+    let model = ModelBin::open(export_dir);
+
+    // Load embeddings so we can build real hidden states
+    println!("Loading embeddings...");
+    let embeddings = model.load_2d("embeddings.weight"); // [155776, 1024]
+
+    // Load layer 0 weights (one layer is enough to verify correctness)
+    println!("Loading layer 0 weights...");
+    let prefix_str = "layers.0.";
+    let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix_str));
+    let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix_str));
+    let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix_str));
+    let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix_str));
+    let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix_str));
+    let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix_str));
+    let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix_str));
+    let q_norm_w = model.load_1d(&format!("{}attention.q_norm.weight", prefix_str));
+    let k_norm_w = model.load_1d(&format!("{}attention.k_norm.weight", prefix_str));
+
+    let gw = GpuLayerWeights {
+        wqkv: gpu.upload_bytes(&wqkv_bytes),
+        wo: gpu.upload_bytes(&wo_bytes),
+        w1: gpu.upload_bytes(&w1_bytes),
+        w3: gpu.upload_bytes(&w3_bytes),
+        w2: gpu.upload_bytes(&w2_bytes),
+        attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+        ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+        q_norm_w: q_norm_w.to_vec(),
+        k_norm_w: k_norm_w.to_vec(),
+        q_norm_w_gpu: gpu.upload_f32(q_norm_w.as_slice().unwrap()),
+        k_norm_w_gpu: gpu.upload_f32(k_norm_w.as_slice().unwrap()),
+        wqkv_f32: bf16_bytes_to_f32_vec(&wqkv_bytes),
+        wo_f32: bf16_bytes_to_f32_vec(&wo_bytes),
+        w1_f32: bf16_bytes_to_f32_vec(&w1_bytes),
+        w3_f32: bf16_bytes_to_f32_vec(&w3_bytes),
+        w2_f32: bf16_bytes_to_f32_vec(&w2_bytes),
+    };
+
+    // Build a small prompt of 30 tokens using real embedding IDs
+    // Use tokens 100..130 (arbitrary but valid IDs well within vocab range)
+    let prefix_len = 20;
+    let text_len = 10;
+    let total_len = prefix_len + text_len;
+    let token_ids: Vec<usize> = (100..100 + total_len).collect();
+
+    // Build embeddings matrix [total_len, DIM]
+    let mut x_full = Array2::<f32>::zeros((total_len, DIM));
+    for (t, &tok) in token_ids.iter().enumerate() {
+        for d in 0..DIM {
+            x_full[[t, d]] = embeddings[[tok, d]];
+        }
+    }
+
+    let max_seq = total_len + 10;
+    let freqs_cis = precompute_freqs_cis(max_seq, HEAD_DIM, ROPE_BASE);
+
+    // === Run A: full prefill of all 30 tokens at once ===
+    println!("\nRun A: full prefill ({} tokens)...", total_len);
+    let full_freqs: Vec<f32> = freqs_cis
+        .slice(s![0..total_len, .., ..])
+        .iter()
+        .cloned()
+        .collect();
+    let full_freqs_gpu = gpu.upload_f32(&full_freqs);
+
+    let mut cache_a = GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, max_seq, HEAD_DIM);
+    let result_a = prefill_slow_layer_gpu(
+        &gpu,
+        &x_full,
+        &gw,
+        &freqs_cis.slice(s![0..total_len, .., ..]).to_owned(),
+        &full_freqs_gpu,
+        &mut cache_a,
+    );
+
+    // Extract the last text_len rows (the text tokens' output)
+    let result_a_text = result_a.slice(s![prefix_len..total_len, ..]).to_owned();
+
+    // === Run B: split prefill — prefix first, then text via with_cache ===
+    println!("Run B: split prefill ({} prefix + {} text)...", prefix_len, text_len);
+
+    // B.1: prefill prefix tokens
+    let x_prefix = x_full.slice(s![0..prefix_len, ..]).to_owned();
+    let prefix_freqs: Vec<f32> = freqs_cis
+        .slice(s![0..prefix_len, .., ..])
+        .iter()
+        .cloned()
+        .collect();
+    let prefix_freqs_gpu = gpu.upload_f32(&prefix_freqs);
+
+    let mut cache_b = GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, max_seq, HEAD_DIM);
+    let _result_b_prefix = prefill_slow_layer_gpu(
+        &gpu,
+        &x_prefix,
+        &gw,
+        &freqs_cis.slice(s![0..prefix_len, .., ..]).to_owned(),
+        &prefix_freqs_gpu,
+        &mut cache_b,
+    );
+
+    assert_eq!(cache_b.len, prefix_len, "cache should have prefix_len entries after prefix prefill");
+
+    // B.2: prefill text tokens using with_cache
+    let x_text = x_full.slice(s![prefix_len..total_len, ..]).to_owned();
+    let text_freqs: Vec<f32> = freqs_cis
+        .slice(s![prefix_len..total_len, .., ..])
+        .iter()
+        .cloned()
+        .collect();
+    let text_freqs_gpu = gpu.upload_f32(&text_freqs);
+
+    let result_b_text = prefill_slow_layer_gpu_with_cache(
+        &gpu,
+        &x_text,
+        &gw,
+        &text_freqs_gpu,
+        &mut cache_b,
+    );
+
+    assert_eq!(cache_b.len, total_len, "cache should have total_len entries after text prefill");
+
+    // === Compare ===
+    println!("\nComparing outputs for the last {} tokens...", text_len);
+    let mut max_diff = 0.0f32;
+    let mut max_diff_pos = (0, 0);
+    for t in 0..text_len {
+        for d in 0..DIM {
+            let diff = (result_a_text[[t, d]] - result_b_text[[t, d]]).abs();
+            if diff > max_diff {
+                max_diff = diff;
+                max_diff_pos = (t, d);
+            }
+        }
+    }
+
+    let tolerance = 1e-4;
+    if max_diff < tolerance {
+        println!(
+            "PASS -- max diff: {:.2e} at [{}, {}] (tolerance: {:.2e})",
+            max_diff, max_diff_pos.0, max_diff_pos.1, tolerance,
+        );
+    } else {
+        println!(
+            "FAIL -- max diff: {:.2e} at [{}, {}] (tolerance: {:.2e})",
+            max_diff, max_diff_pos.0, max_diff_pos.1, tolerance,
+        );
+        // Print a few values around the worst mismatch for debugging
+        let t = max_diff_pos.0;
+        println!("  Row {} of result_a_text (first 8 dims): {:?}",
+            t,
+            (0..8.min(DIM)).map(|d| result_a_text[[t, d]]).collect::<Vec<f32>>(),
+        );
+        println!("  Row {} of result_b_text (first 8 dims): {:?}",
+            t,
+            (0..8.min(DIM)).map(|d| result_b_text[[t, d]]).collect::<Vec<f32>>(),
+        );
+        std::process::exit(1);
+    }
+}
+
+/// Smoketest: verify that KV cache snapshot/restore produces identical results.
+///
+/// 1. Prefill 20 tokens through layer 0 → snapshot
+/// 2. Append 10 tokens → get output A
+/// 3. Restore snapshot → cache.len == 20 again
+/// 4. Append same 10 tokens → get output B
+/// 5. A and B must be identical
+fn test_kv_snapshot(export_dir: &PathBuf) {
+    println!("=== test-kv-snapshot: snapshot/restore correctness ===\n");
+
+    let gpu = GpuContext::new();
+    let model = ModelBin::open(export_dir);
+
+    // Load embeddings
+    println!("Loading embeddings...");
+    let embeddings = model.load_2d("embeddings.weight");
+
+    // Load layer 0 weights
+    println!("Loading layer 0 weights...");
+    let prefix_str = "layers.0.";
+    let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix_str));
+    let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix_str));
+    let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix_str));
+    let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix_str));
+    let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix_str));
+    let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix_str));
+    let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix_str));
+    let q_norm_w = model.load_1d(&format!("{}attention.q_norm.weight", prefix_str));
+    let k_norm_w = model.load_1d(&format!("{}attention.k_norm.weight", prefix_str));
+
+    let gw = GpuLayerWeights {
+        wqkv: gpu.upload_bytes(&wqkv_bytes),
+        wo: gpu.upload_bytes(&wo_bytes),
+        w1: gpu.upload_bytes(&w1_bytes),
+        w3: gpu.upload_bytes(&w3_bytes),
+        w2: gpu.upload_bytes(&w2_bytes),
+        attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+        ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+        q_norm_w: q_norm_w.to_vec(),
+        k_norm_w: k_norm_w.to_vec(),
+        q_norm_w_gpu: gpu.upload_f32(q_norm_w.as_slice().unwrap()),
+        k_norm_w_gpu: gpu.upload_f32(k_norm_w.as_slice().unwrap()),
+        wqkv_f32: bf16_bytes_to_f32_vec(&wqkv_bytes),
+        wo_f32: bf16_bytes_to_f32_vec(&wo_bytes),
+        w1_f32: bf16_bytes_to_f32_vec(&w1_bytes),
+        w3_f32: bf16_bytes_to_f32_vec(&w3_bytes),
+        w2_f32: bf16_bytes_to_f32_vec(&w2_bytes),
+    };
+
+    let prefix_len = 20;
+    let text_len = 10;
+    let total_len = prefix_len + text_len;
+    let token_ids: Vec<usize> = (100..100 + total_len).collect();
+
+    // Build embeddings matrix [total_len, DIM]
+    let mut x_all = Array2::<f32>::zeros((total_len, DIM));
+    for (t, &tok) in token_ids.iter().enumerate() {
+        for d in 0..DIM {
+            x_all[[t, d]] = embeddings[[tok, d]];
+        }
+    }
+
+    let max_seq = total_len + 10;
+    let freqs_cis = precompute_freqs_cis(max_seq, HEAD_DIM, ROPE_BASE);
+
+    // --- Step 1: Prefill prefix (20 tokens) ---
+    println!("Step 1: Prefill {} prefix tokens...", prefix_len);
+    let x_prefix = x_all.slice(s![0..prefix_len, ..]).to_owned();
+    let prefix_freqs_gpu = gpu.upload_f32(
+        &freqs_cis.slice(s![0..prefix_len, .., ..]).iter().cloned().collect::<Vec<f32>>(),
+    );
+
+    let mut cache = GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, max_seq, HEAD_DIM);
+    let _prefix_out = prefill_slow_layer_gpu(
+        &gpu,
+        &x_prefix,
+        &gw,
+        &freqs_cis.slice(s![0..prefix_len, .., ..]).to_owned(),
+        &prefix_freqs_gpu,
+        &mut cache,
+    );
+    assert_eq!(cache.len, prefix_len, "cache should have {} entries after prefix prefill", prefix_len);
+    println!("  cache.len = {} (correct)", cache.len);
+
+    // --- Step 2: Snapshot ---
+    println!("Step 2: Snapshot KV cache...");
+    let snapshot = snapshot_kv_caches(std::slice::from_ref(&cache));
+    assert_eq!(snapshot.len, prefix_len);
+    assert_eq!(snapshot.k_data.len(), 1);
+    assert_eq!(snapshot.v_data.len(), 1);
+    println!("  snapshot.len = {}, layers = {}", snapshot.len, snapshot.k_data.len());
+
+    // --- Step 3: Append 10 more tokens → output A ---
+    println!("Step 3: Append {} text tokens (run A)...", text_len);
+    let x_text = x_all.slice(s![prefix_len..total_len, ..]).to_owned();
+    let text_freqs_gpu = gpu.upload_f32(
+        &freqs_cis.slice(s![prefix_len..total_len, .., ..]).iter().cloned().collect::<Vec<f32>>(),
+    );
+
+    let result_a = prefill_slow_layer_gpu_with_cache(
+        &gpu,
+        &x_text,
+        &gw,
+        &text_freqs_gpu,
+        &mut cache,
+    );
+    assert_eq!(cache.len, total_len, "cache should have {} entries after text prefill", total_len);
+    println!("  cache.len = {} (correct)", cache.len);
+
+    // --- Step 4: Restore from snapshot ---
+    println!("Step 4: Restore from snapshot...");
+    restore_kv_caches(std::slice::from_mut(&mut cache), &snapshot);
+    assert_eq!(cache.len, prefix_len, "after restore, cache.len should be {} but got {}", prefix_len, cache.len);
+    println!("  cache.len = {} (correct, restored)", cache.len);
+
+    // --- Step 5: Append same 10 tokens again → output B ---
+    println!("Step 5: Append same {} text tokens again (run B)...", text_len);
+    let result_b = prefill_slow_layer_gpu_with_cache(
+        &gpu,
+        &x_text,
+        &gw,
+        &text_freqs_gpu,
+        &mut cache,
+    );
+    assert_eq!(cache.len, total_len, "cache should have {} entries after second text prefill", total_len);
+    println!("  cache.len = {} (correct)", cache.len);
+
+    // --- Step 6: Compare outputs ---
+    println!("\nComparing outputs for {} text tokens...", text_len);
+    let mut max_diff = 0.0f32;
+    let mut max_diff_pos = (0, 0);
+    for t in 0..text_len {
+        for d in 0..DIM {
+            let diff = (result_a[[t, d]] - result_b[[t, d]]).abs();
+            if diff > max_diff {
+                max_diff = diff;
+                max_diff_pos = (t, d);
+            }
+        }
+    }
+
+    let tolerance = 0.0; // Should be bit-identical since it's a memcpy restore
+    if max_diff <= tolerance {
+        println!(
+            "PASS -- max diff: {:.2e} at [{}, {}] (expecting bit-identical: {:.2e})",
+            max_diff, max_diff_pos.0, max_diff_pos.1, tolerance,
+        );
+    } else {
+        println!(
+            "FAIL -- max diff: {:.2e} at [{}, {}] (expecting bit-identical)",
+            max_diff, max_diff_pos.0, max_diff_pos.1,
+        );
+        let t = max_diff_pos.0;
+        println!("  Row {} of result_a (first 8 dims): {:?}",
+            t,
+            (0..8.min(DIM)).map(|d| result_a[[t, d]]).collect::<Vec<f32>>(),
+        );
+        println!("  Row {} of result_b (first 8 dims): {:?}",
+            t,
+            (0..8.min(DIM)).map(|d| result_b[[t, d]]).collect::<Vec<f32>>(),
+        );
+        std::process::exit(1);
+    }
+}
+
 // main
 // =====================================================================
 
@@ -6745,8 +7583,11 @@ fn main() {
             run_generate(&config);
         }
         "bench-dac" => run_bench_dac(&export_dir),
+        "test-attn-offset" => test_attention_offset_equivalence(),
+        "test-prefill-cache" => test_prefill_cache(&export_dir),
+        "test-kv-snapshot" => test_kv_snapshot(&export_dir),
         _ => {
-            eprintln!("Unknown mode '{}'. Use t1, t2, t3, t4, t5, t6, bench-dac, or generate.", mode);
+            eprintln!("Unknown mode '{}'. Use t1..t6, bench-dac, test-attn-offset, test-prefill-cache, test-kv-snapshot, or generate.", mode);
             std::process::exit(1);
         }
     }
