@@ -3645,6 +3645,382 @@ fn run_t6(export_dir: &PathBuf) {
 }
 
 // =====================================================================
+// T10.1: DAC Benchmark Harness
+// =====================================================================
+
+/// Accumulated timings (in nanoseconds) for each operation category
+/// across the entire DAC decode pipeline.
+struct DacTimings {
+    conv1d_ns: u64,
+    conv_transpose1d_ns: u64,
+    snake_ns: u64,
+    transformer_ns: u64,
+    other_ns: u64,
+}
+
+impl DacTimings {
+    fn new() -> Self {
+        DacTimings {
+            conv1d_ns: 0,
+            conv_transpose1d_ns: 0,
+            snake_ns: 0,
+            transformer_ns: 0,
+            other_ns: 0,
+        }
+    }
+
+    fn total_ns(&self) -> u64 {
+        self.conv1d_ns + self.conv_transpose1d_ns + self.snake_ns + self.transformer_ns + self.other_ns
+    }
+
+    fn print_report(&self, n_frames: usize) {
+        let total = self.total_ns() as f64;
+        let pct = |ns: u64| -> f64 {
+            if total > 0.0 { ns as f64 / total * 100.0 } else { 0.0 }
+        };
+        let secs = |ns: u64| -> f64 { ns as f64 / 1_000_000_000.0 };
+
+        println!();
+        println!("DAC Decode Benchmark ({} frames)", n_frames);
+        println!("================================");
+        println!("Conv1d total:          {:.4}s ({:.1}%)", secs(self.conv1d_ns), pct(self.conv1d_ns));
+        println!("ConvTranspose1d total: {:.4}s ({:.1}%)", secs(self.conv_transpose1d_ns), pct(self.conv_transpose1d_ns));
+        println!("Snake activation:      {:.4}s ({:.1}%)", secs(self.snake_ns), pct(self.snake_ns));
+        println!("Transformer:           {:.4}s ({:.1}%)", secs(self.transformer_ns), pct(self.transformer_ns));
+        println!("Other:                 {:.4}s ({:.1}%)", secs(self.other_ns), pct(self.other_ns));
+        println!("================================");
+        println!("Total DAC decode:      {:.4}s", secs(self.total_ns()));
+        let per_frame = if n_frames > 0 { secs(self.total_ns()) / n_frames as f64 } else { 0.0 };
+        println!("Per frame:             {:.6}s", per_frame);
+    }
+}
+
+/// Timed version of residual_unit: accumulates timings into DacTimings.
+fn residual_unit_timed(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    dim: usize,
+    dilation: usize,
+    timings: &mut DacTimings,
+) -> Tensor3D {
+    // block.0 = Snake1d(dim)
+    let alpha0 = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let t0 = Instant::now();
+    let x = snake_activation(input, &alpha0);
+    timings.snake_ns += t0.elapsed().as_nanos() as u64;
+
+    // block.1 = CausalWNConv1d(dim, dim, kernel_size=7, dilation=dilation)
+    let (w1, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b1 = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let t1 = Instant::now();
+    let x = causal_conv1d(&x, &w1, &b1, dim, dim, 7, 1, dilation, 1);
+    timings.conv1d_ns += t1.elapsed().as_nanos() as u64;
+
+    // block.2 = Snake1d(dim)
+    let alpha2 = codec.load_1d(&format!("{}.block.2.alpha", prefix));
+    let t2 = Instant::now();
+    let x = snake_activation(&x, &alpha2);
+    timings.snake_ns += t2.elapsed().as_nanos() as u64;
+
+    // block.3 = CausalWNConv1d(dim, dim, kernel_size=1)
+    let (w3, _, _, _) = codec.load_3d(&format!("{}.block.3.conv.weight", prefix));
+    let b3 = codec.load_1d(&format!("{}.block.3.conv.bias", prefix));
+    let t3 = Instant::now();
+    let y = causal_conv1d(&x, &w3, &b3, dim, dim, 1, 1, 1, 1);
+    timings.conv1d_ns += t3.elapsed().as_nanos() as u64;
+
+    // Residual: trim input if needed
+    let t4 = Instant::now();
+    let pad = input.d2 as isize - y.d2 as isize;
+    let residual = if pad > 0 {
+        unpad1d(input, 0, pad as usize)
+    } else {
+        input.clone()
+    };
+    let result = tensor_add(&residual, &y);
+    timings.other_ns += t4.elapsed().as_nanos() as u64;
+
+    result
+}
+
+/// Timed version of decoder_block: accumulates timings into DacTimings.
+fn decoder_block_timed(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    input_dim: usize,
+    output_dim: usize,
+    stride: usize,
+    timings: &mut DacTimings,
+) -> Tensor3D {
+    // block.0 = Snake1d(input_dim)
+    let alpha = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let t0 = Instant::now();
+    let x = snake_activation(input, &alpha);
+    timings.snake_ns += t0.elapsed().as_nanos() as u64;
+
+    // block.1 = CausalWNConvTranspose1d
+    let kernel_size = 2 * stride;
+    let (w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let t1 = Instant::now();
+    let x = causal_conv_transpose1d(&x, &w, &b, input_dim, output_dim, kernel_size, stride);
+    timings.conv_transpose1d_ns += t1.elapsed().as_nanos() as u64;
+
+    // Residual units
+    let x = residual_unit_timed(&x, codec, &format!("{}.block.2", prefix), output_dim, 1, timings);
+    let x = residual_unit_timed(&x, codec, &format!("{}.block.3", prefix), output_dim, 3, timings);
+    residual_unit_timed(&x, codec, &format!("{}.block.4", prefix), output_dim, 9, timings)
+}
+
+/// Timed version of convnext_block: accumulates timings into DacTimings.
+fn convnext_block_timed(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    dim: usize,
+    timings: &mut DacTimings,
+) -> Tensor3D {
+    // dwconv: CausalConvNet(dim, dim, kernel_size=7, groups=dim)
+    let (dw_w, _, _, _) = codec.load_3d(&format!("{}.dwconv.conv.weight", prefix));
+    let dw_b = codec.load_1d(&format!("{}.dwconv.conv.bias", prefix));
+    let t0 = Instant::now();
+    let x = causal_conv1d(input, &dw_w, &dw_b, dim, 1, 7, 1, 1, dim);
+    timings.conv1d_ns += t0.elapsed().as_nanos() as u64;
+
+    // The rest (layer norm, linear layers, gelu, gamma, residual) goes to other
+    let t1 = Instant::now();
+
+    let batch = x.d0;
+    let length = x.d2;
+    let norm_w = codec.load_1d(&format!("{}.norm.weight", prefix));
+    let norm_b = codec.load_1d(&format!("{}.norm.bias", prefix));
+
+    let mut transposed = vec![0.0f32; batch * length * dim];
+    for b in 0..batch {
+        for t in 0..length {
+            for c in 0..dim {
+                transposed[(b * length + t) * dim + c] = x.get(b, c, t);
+            }
+        }
+    }
+    let normed = layer_norm_1d(&transposed, dim, &norm_w, &norm_b, 1e-6);
+
+    let mlp_dim = 4 * dim;
+    let (pw1_w, _, _) = codec.load_2d(&format!("{}.pwconv1.weight", prefix));
+    let pw1_b = codec.load_1d(&format!("{}.pwconv1.bias", prefix));
+    let bl = batch * length;
+    let mut after_pw1 = vec![0.0f32; bl * mlp_dim];
+    for i in 0..bl {
+        for o in 0..mlp_dim {
+            let mut sum = pw1_b[o];
+            for d in 0..dim {
+                sum += normed[i * dim + d] * pw1_w[o * dim + d];
+            }
+            after_pw1[i * mlp_dim + o] = gelu(sum);
+        }
+    }
+
+    let (pw2_w, _, _) = codec.load_2d(&format!("{}.pwconv2.weight", prefix));
+    let pw2_b = codec.load_1d(&format!("{}.pwconv2.bias", prefix));
+    let mut after_pw2 = vec![0.0f32; bl * dim];
+    for i in 0..bl {
+        for o in 0..dim {
+            let mut sum = pw2_b[o];
+            for d in 0..mlp_dim {
+                sum += after_pw1[i * mlp_dim + d] * pw2_w[o * mlp_dim + d];
+            }
+            after_pw2[i * dim + o] = sum;
+        }
+    }
+
+    let gamma = codec.load_1d(&format!("{}.gamma", prefix));
+    for i in 0..bl {
+        for c in 0..dim {
+            after_pw2[i * dim + c] *= gamma[c];
+        }
+    }
+
+    let mut out = input.clone();
+    for b in 0..batch {
+        for t in 0..length {
+            for c in 0..dim {
+                let val = after_pw2[(b * length + t) * dim + c];
+                let cur = out.get(b, c, t);
+                out.set(b, c, t, cur + val);
+            }
+        }
+    }
+    timings.other_ns += t1.elapsed().as_nanos() as u64;
+
+    out
+}
+
+/// Timed version of quantizer_upsample.
+fn quantizer_upsample_timed(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    dim: usize,
+    timings: &mut DacTimings,
+) -> Tensor3D {
+    let mut x = input.clone();
+    for stage in 0..2 {
+        let prefix = format!("quantizer.upsample.{}", stage);
+
+        let (w, _, _, _) = codec.load_3d(&format!("{}.0.conv.weight", prefix));
+        let b = codec.load_1d(&format!("{}.0.conv.bias", prefix));
+        let t0 = Instant::now();
+        x = causal_conv_transpose1d(&x, &w, &b, dim, dim, 2, 2);
+        timings.conv_transpose1d_ns += t0.elapsed().as_nanos() as u64;
+
+        x = convnext_block_timed(&x, codec, &format!("{}.1", prefix), dim, timings);
+    }
+    x
+}
+
+fn run_bench_dac(export_dir: &PathBuf) {
+    println!("=== bench-dac: DAC Codec Decoder Benchmark ===\n");
+
+    // Load codec weights
+    let codec = CodecBin::open(export_dir);
+
+    let n_codebooks = 10usize;
+    let t_len = 38usize;
+
+    println!("Benchmark config: {} codebooks x {} frames\n", n_codebooks, t_len);
+
+    let mut timings = DacTimings::new();
+
+    let decode_start = Instant::now();
+
+    // ===================================================================
+    // Step 1: Codebook lookup + sum (timed as "other")
+    // ===================================================================
+    let step1_start = Instant::now();
+
+    let sem_cb = codec.load_flat("quantizer.semantic_quantizer.quantizers.0.codebook.weight");
+    let sem_cb_data = sem_cb.0;
+    let sem_codebook_size = 4096usize;
+    let codebook_dim = 8usize;
+    let out_dim = 1024usize;
+
+    // Use zeros for indices (safe: index 0 is always valid)
+    let sem_indices: Vec<i64> = vec![0i64; t_len];
+    let sem_embed = codebook_lookup(&sem_indices, &sem_cb_data, sem_codebook_size, codebook_dim);
+
+    let (sem_out_w, _, _, _) = codec.load_3d("quantizer.semantic_quantizer.quantizers.0.out_proj.weight");
+    let sem_out_b = codec.load_1d("quantizer.semantic_quantizer.quantizers.0.out_proj.bias");
+    let z_q_semantic = out_proj_conv1d(&sem_embed, &sem_out_w, &sem_out_b, out_dim, codebook_dim);
+
+    let res_codebook_size = 1024usize;
+    let mut z_q_residual = Tensor3D::zeros(1, out_dim, t_len);
+
+    for cb in 0..9 {
+        let cb_name = format!("quantizer.quantizer.quantizers.{}.codebook.weight", cb);
+        let cb_data = codec.load_flat(&cb_name).0;
+
+        let indices: Vec<i64> = vec![0i64; t_len];
+        let embed = codebook_lookup(&indices, &cb_data, res_codebook_size, codebook_dim);
+
+        let out_w_name = format!("quantizer.quantizer.quantizers.{}.out_proj.weight", cb);
+        let out_b_name = format!("quantizer.quantizer.quantizers.{}.out_proj.bias", cb);
+        let (out_w, _, _, _) = codec.load_3d(&out_w_name);
+        let out_b = codec.load_1d(&out_b_name);
+        let z_q_i = out_proj_conv1d(&embed, &out_w, &out_b, out_dim, codebook_dim);
+
+        for i in 0..z_q_residual.data.len() {
+            z_q_residual.data[i] += z_q_i.data[i];
+        }
+    }
+
+    let z_q = tensor_add(&z_q_semantic, &z_q_residual);
+    timings.other_ns += step1_start.elapsed().as_nanos() as u64;
+
+    println!("  Step 1 (codebook lookup): done, z_q=[1, {}, {}]", z_q.d1, z_q.d2);
+
+    // ===================================================================
+    // Step 2: Post-module transformer (timed as "transformer")
+    // ===================================================================
+    let step2_start = Instant::now();
+    let z_q = quantizer_post_module_transformer(
+        &z_q,
+        &codec,
+        "quantizer.post_module",
+        1024,
+        16,
+        8,
+    );
+    timings.transformer_ns += step2_start.elapsed().as_nanos() as u64;
+
+    println!("  Step 2 (transformer): done, z_q=[1, {}, {}]", z_q.d1, z_q.d2);
+
+    // ===================================================================
+    // Step 3: Quantizer upsample (timed per-op inside)
+    // ===================================================================
+    let z_q = quantizer_upsample_timed(&z_q, &codec, 1024, &mut timings);
+
+    println!("  Step 3 (upsample): done, z_q=[1, {}, {}]", z_q.d1, z_q.d2);
+
+    // ===================================================================
+    // Step 4: Decoder
+    // ===================================================================
+
+    // 4a: Initial conv
+    let (w0, _, _, _) = codec.load_3d("decoder.model.0.conv.weight");
+    let b0 = codec.load_1d("decoder.model.0.conv.bias");
+    let t4a = Instant::now();
+    let mut x = causal_conv1d(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1);
+    timings.conv1d_ns += t4a.elapsed().as_nanos() as u64;
+
+    println!("  Step 4a (initial conv): done, x=[1, {}, {}]", x.d1, x.d2);
+
+    // Decoder blocks
+    let block_configs: [(usize, usize, usize); 4] = [
+        (1536, 768, 8),
+        (768, 384, 8),
+        (384, 192, 4),
+        (192, 96, 2),
+    ];
+
+    for (i, (in_dim, out_dim, stride)) in block_configs.iter().enumerate() {
+        x = decoder_block_timed(
+            &x,
+            &codec,
+            &format!("decoder.model.{}", i + 1),
+            *in_dim,
+            *out_dim,
+            *stride,
+            &mut timings,
+        );
+        println!("  Step 4{} (decoder block {}): done, x=[1, {}, {}]",
+            (b'b' + i as u8) as char, i, x.d1, x.d2);
+    }
+
+    // Final Snake + Conv + Tanh
+    let alpha_final = codec.load_1d("decoder.model.5.alpha");
+    let tf0 = Instant::now();
+    x = snake_activation(&x, &alpha_final);
+    timings.snake_ns += tf0.elapsed().as_nanos() as u64;
+
+    let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
+    let bf = codec.load_1d("decoder.model.6.conv.bias");
+    let tf1 = Instant::now();
+    x = causal_conv1d(&x, &wf, &bf, 1, 96, 7, 1, 1, 1);
+    timings.conv1d_ns += tf1.elapsed().as_nanos() as u64;
+
+    let tf2 = Instant::now();
+    x = tanh_activation(&x);
+    timings.other_ns += tf2.elapsed().as_nanos() as u64;
+
+    let _total_decode_time = decode_start.elapsed();
+
+    println!("\n  Output: [1, {}, {}] ({} audio samples)", x.d1, x.d2, x.d2);
+
+    timings.print_report(t_len);
+}
+
+// =====================================================================
 // BPE Tokenizer (tiktoken-compatible)
 // =====================================================================
 
@@ -4940,7 +5316,7 @@ fn main() {
             }
             _ => {
                 eprintln!("Unknown arg: {}", args[i]);
-                eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|generate]");
+                eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate]");
                 eprintln!("       [--text TEXT] [--output FILE] [--reference-codes FILE]");
                 eprintln!("       [--checkpoint-dir DIR] [--max-tokens N] [--temperature F]");
                 eprintln!("       [--top-k N] [--top-p F] [--seed N]");
@@ -4976,8 +5352,9 @@ fn main() {
             };
             run_generate(&config);
         }
+        "bench-dac" => run_bench_dac(&export_dir),
         _ => {
-            eprintln!("Unknown mode '{}'. Use t1, t2, t3, t4, t5, t6, or generate.", mode);
+            eprintln!("Unknown mode '{}'. Use t1, t2, t3, t4, t5, t6, bench-dac, or generate.", mode);
             std::process::exit(1);
         }
     }
