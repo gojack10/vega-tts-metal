@@ -1460,8 +1460,11 @@ impl GpuContext {
             &k as *const u32 as *const std::ffi::c_void,
         );
 
-        let threads_per_group = std::cmp::min(m as u64, 256);
-        let num_groups = (m as u64 + threads_per_group - 1) / threads_per_group;
+        // Optimized dispatch: 1 SIMD group (32 threads) per output row,
+        // 256 threads per threadgroup = 8 rows per threadgroup
+        let threads_per_group: u64 = 256;
+        let rows_per_group = threads_per_group / 32;
+        let num_groups = (m as u64 + rows_per_group - 1) / rows_per_group;
         enc.dispatch_thread_groups(
             metal::MTLSize::new(num_groups, 1, 1),
             metal::MTLSize::new(threads_per_group, 1, 1),
@@ -1635,8 +1638,11 @@ impl GpuContext {
             std::mem::size_of::<u32>() as u64,
             &k as *const u32 as *const std::ffi::c_void,
         );
-        let threads_per_group = std::cmp::min(m as u64, 256);
-        let num_groups = (m as u64 + threads_per_group - 1) / threads_per_group;
+        // Optimized dispatch: 1 SIMD group (32 threads) per output row,
+        // 256 threads per threadgroup = 8 rows per threadgroup
+        let threads_per_group: u64 = 256;
+        let rows_per_group = threads_per_group / 32;
+        let num_groups = (m as u64 + rows_per_group - 1) / rows_per_group;
         enc.dispatch_thread_groups(
             metal::MTLSize::new(num_groups, 1, 1),
             metal::MTLSize::new(threads_per_group, 1, 1),

@@ -19,8 +19,13 @@ inline float bf16_to_f32(ushort bits) {
 // =====================================================================
 // bf16_matvec: W[M, K] (bf16 stored as ushort, row-major) @ x[K] (float) -> y[M] (float)
 //
-// Each thread computes one output row: y[row] = dot(W[row, :], x[:])
-// Accumulation in float32 for numerical accuracy.
+// Optimized: one SIMD group (32 threads) per output row.
+// - Input vector x cached in threadgroup shared memory
+// - Vectorized ushort4 loads for coalesced weight reads
+// - simd_sum() for fast cross-lane reduction
+//
+// Dispatch: threads_per_group = 256, threadgroups = ceil(M / 8)
+// (256 threads / 32 SIMD width = 8 rows per threadgroup)
 // =====================================================================
 kernel void bf16_matvec(
     device const ushort *W [[buffer(0)]],   // [M, K] bf16 weights as ushort
@@ -28,31 +33,52 @@ kernel void bf16_matvec(
     device float *y [[buffer(2)]],          // [M] f32 output vector
     constant uint &M [[buffer(3)]],
     constant uint &K [[buffer(4)]],
-    uint tid [[thread_position_in_grid]]
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
 ) {
-    if (tid >= M) return;
+    // Cache x in threadgroup shared memory (max K = 3072 across all matvecs)
+    threadgroup float x_cache[3072];
+    for (uint i = tid_in_tg; i < K; i += tg_size) {
+        x_cache[i] = x[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pointer to this row of W
-    device const ushort *row = W + (uint64_t)tid * K;
+    // Each SIMD group (32 threads) handles one output row
+    uint rows_per_tg = tg_size / 32;
+    uint row = tg_id * rows_per_tg + simd_gid;
+    if (row >= M) return;
+
+    device const ushort *w_row = W + (uint64_t)row * K;
 
     float acc = 0.0f;
 
-    // Process in chunks of 4 for better throughput
-    uint k = 0;
-    uint K4 = (K / 4) * 4;
-    for (; k < K4; k += 4) {
-        float w0 = bf16_to_f32(row[k]);
-        float w1 = bf16_to_f32(row[k+1]);
-        float w2 = bf16_to_f32(row[k+2]);
-        float w3 = bf16_to_f32(row[k+3]);
-        acc += w0 * x[k] + w1 * x[k+1] + w2 * x[k+2] + w3 * x[k+3];
+    // Each lane processes elements at stride 128 (32 lanes × 4 elements per ushort4).
+    // Adjacent lanes read adjacent ushort4 blocks → coalesced memory access.
+    uint k = simd_lid * 4;
+    for (; k + 3 < K; k += 32 * 4) {
+        ushort4 w_bits = *(device const ushort4 *)(w_row + k);
+        acc += bf16_to_f32(w_bits.x) * x_cache[k]
+             + bf16_to_f32(w_bits.y) * x_cache[k + 1]
+             + bf16_to_f32(w_bits.z) * x_cache[k + 2]
+             + bf16_to_f32(w_bits.w) * x_cache[k + 3];
     }
-    // Handle remainder
-    for (; k < K; k++) {
-        acc += bf16_to_f32(row[k]) * x[k];
+    // Handle remainder (K not multiple of 128)
+    for (; k < K; k += 32) {
+        if (k < K) {
+            acc += bf16_to_f32(w_row[k]) * x_cache[k];
+        }
     }
 
-    y[tid] = acc;
+    // SIMD-wide reduction: sum across all 32 lanes
+    acc = simd_sum(acc);
+
+    // Lane 0 writes the result
+    if (simd_lid == 0) {
+        y[row] = acc;
+    }
 }
 
 // =====================================================================
