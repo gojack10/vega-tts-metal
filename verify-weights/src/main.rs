@@ -1,0 +1,4984 @@
+use base64::Engine;
+use byteorder::{LittleEndian, ReadBytesExt};
+use half::bf16;
+use ndarray::{s, Array1, Array2, Array3};
+use ndarray_npy::ReadNpyExt;
+use rand::Rng;
+use rand::SeedableRng;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::time::Instant;
+
+// --- Manifest types ---
+
+#[derive(Deserialize, Debug)]
+struct TensorInfo {
+    shape: Vec<usize>,
+    dtype: String,
+    offset: u64,
+    size_bytes: u64,
+}
+
+// --- Binary format reader ---
+
+struct BinHeader {
+    num_tensors: u32,
+}
+
+struct BinTensorEntry {
+    name: String,
+    shape: Vec<u32>,
+    dtype: u8,
+    offset: u64,
+}
+
+fn read_bin_header(r: &mut impl Read) -> BinHeader {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).expect("failed to read magic");
+    assert_eq!(&magic, b"FISH", "bad magic: expected FISH");
+
+    let version = r.read_u32::<LittleEndian>().expect("failed to read version");
+    assert_eq!(version, 1, "unsupported version: {}", version);
+
+    let num_tensors = r.read_u32::<LittleEndian>().expect("failed to read num_tensors");
+    BinHeader { num_tensors }
+}
+
+fn read_bin_index(r: &mut impl Read, num_tensors: u32) -> Vec<BinTensorEntry> {
+    let mut entries = Vec::with_capacity(num_tensors as usize);
+    for _ in 0..num_tensors {
+        let name_len = r.read_u32::<LittleEndian>().expect("name_len") as usize;
+        let mut name_buf = vec![0u8; name_len];
+        r.read_exact(&mut name_buf).expect("name bytes");
+        let name = String::from_utf8(name_buf).expect("tensor name not utf8");
+
+        let ndim = r.read_u32::<LittleEndian>().expect("ndim") as usize;
+        let mut shape = Vec::with_capacity(ndim);
+        for _ in 0..ndim {
+            shape.push(r.read_u32::<LittleEndian>().expect("shape dim"));
+        }
+
+        let dtype = r.read_u8().expect("dtype");
+        let offset = r.read_u64::<LittleEndian>().expect("offset");
+
+        entries.push(BinTensorEntry {
+            name,
+            shape,
+            dtype,
+            offset,
+        });
+    }
+    entries
+}
+
+/// Read f32 data from a .bin file at the given byte offset, return as Vec<f32>.
+fn read_f32_tensor(path: &PathBuf, data_offset: u64, num_elements: usize) -> Vec<f32> {
+    let file = fs::File::open(path).expect("failed to open bin file for f32 tensor read");
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(data_offset))
+        .expect("seek failed");
+
+    let mut data = vec![0.0f32; num_elements];
+    for v in data.iter_mut() {
+        *v = reader
+            .read_f32::<LittleEndian>()
+            .expect("failed to read f32 element");
+    }
+    data
+}
+
+/// Read bf16 data from model.bin at the given byte offset, return as Vec<f32>.
+fn read_bf16_tensor(path: &PathBuf, data_offset: u64, num_elements: usize) -> Vec<f32> {
+    let file = fs::File::open(path).expect("failed to open model.bin for tensor read");
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(data_offset))
+        .expect("seek failed");
+
+    let mut buf = vec![0u8; num_elements * 2];
+    reader
+        .read_exact(&mut buf)
+        .expect("failed to read tensor data");
+
+    buf.chunks_exact(2)
+        .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+        .collect()
+}
+
+/// Read raw bf16 bytes from model.bin at the given byte offset.
+/// Returns the raw bytes (2 bytes per element) without converting to f32.
+/// This is used for uploading weights directly to Metal GPU buffers.
+fn read_raw_bf16_bytes(path: &PathBuf, data_offset: u64, num_elements: usize) -> Vec<u8> {
+    let file = fs::File::open(path).expect("failed to open model.bin for raw read");
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(data_offset))
+        .expect("seek failed");
+
+    let mut buf = vec![0u8; num_elements * 2];
+    reader
+        .read_exact(&mut buf)
+        .expect("failed to read raw tensor data");
+    buf
+}
+
+/// Read a float32 .npy file into a flat Vec<f32>.
+fn read_f32_npy(path: &PathBuf) -> Vec<f32> {
+    let file = fs::File::open(path)
+        .unwrap_or_else(|e| panic!("cannot open {}: {}", path.display(), e));
+    let reader = BufReader::new(file);
+    // Try reading as different shapes
+    let arr: ndarray::ArrayD<f32> = ndarray::ArrayD::<f32>::read_npy(reader)
+        .unwrap_or_else(|e| panic!("failed to parse npy {}: {}", path.display(), e));
+    arr.into_raw_vec()
+}
+
+/// Read a float32 .npy file into Array2<f32> with known shape.
+fn read_f32_npy_2d(path: &PathBuf, rows: usize, cols: usize) -> Array2<f32> {
+    let data = read_f32_npy(path);
+    assert_eq!(
+        data.len(),
+        rows * cols,
+        "npy size {} != expected {}x{}={}",
+        data.len(),
+        rows,
+        cols,
+        rows * cols
+    );
+    Array2::from_shape_vec((rows, cols), data).expect("reshape failed")
+}
+
+/// Read an int64 .npy file into a Vec<i64>.
+fn read_i64_npy(path: &PathBuf) -> Vec<i64> {
+    let file = fs::File::open(path)
+        .unwrap_or_else(|e| panic!("cannot open {}: {}", path.display(), e));
+    let reader = BufReader::new(file);
+    let arr: ndarray::ArrayD<i64> = ndarray::ArrayD::<i64>::read_npy(reader)
+        .unwrap_or_else(|e| panic!("failed to parse npy {}: {}", path.display(), e));
+    arr.into_raw_vec()
+}
+
+// =====================================================================
+// T2 operations: all in f32
+// =====================================================================
+
+/// RMSNorm: x * rsqrt(mean(x*x, dim=-1) + eps) * weight
+/// Matches the custom RMSNorm in llama.py.
+/// weight is bf16 in the model but we load it as f32.
+fn rms_norm(x: &Array2<f32>, weight: &Array1<f32>, eps: f32) -> Array2<f32> {
+    let rows = x.nrows();
+    let cols = x.ncols();
+    let mut out = Array2::<f32>::zeros((rows, cols));
+    for i in 0..rows {
+        let row = x.row(i);
+        // mean of squares
+        let mean_sq: f32 = row.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+        let scale = 1.0 / (mean_sq + eps).sqrt();
+        for j in 0..cols {
+            out[[i, j]] = row[j] * scale * weight[j];
+        }
+    }
+    out
+}
+
+/// Per-head RMSNorm for QK norms.
+/// x shape: [seq_len, n_heads, head_dim]
+/// weight shape: [head_dim] - broadcast across all heads
+fn per_head_rms_norm(
+    x: &Array3<f32>,
+    weight: &Array1<f32>,
+    eps: f32,
+) -> Array3<f32> {
+    let seq_len = x.shape()[0];
+    let n_heads = x.shape()[1];
+    let head_dim = x.shape()[2];
+    let mut out = Array3::<f32>::zeros((seq_len, n_heads, head_dim));
+    for s in 0..seq_len {
+        for h in 0..n_heads {
+            let mut mean_sq: f32 = 0.0;
+            for d in 0..head_dim {
+                let v = x[[s, h, d]];
+                mean_sq += v * v;
+            }
+            mean_sq /= head_dim as f32;
+            let scale = 1.0 / (mean_sq + eps).sqrt();
+            for d in 0..head_dim {
+                out[[s, h, d]] = x[[s, h, d]] * scale * weight[d];
+            }
+        }
+    }
+    out
+}
+
+/// Precompute RoPE frequencies, matching llama.py precompute_freqs_cis.
+/// Returns [seq_len, head_dim/2, 2] where last dim is [cos, sin].
+/// The Python code stores these as bf16, so we replicate that truncation.
+fn precompute_freqs_cis(seq_len: usize, head_dim: usize, base: f64) -> Array3<f32> {
+    let half_dim = head_dim / 2;
+    let mut freqs = Array2::<f32>::zeros((seq_len, half_dim));
+    for d in 0..half_dim {
+        let freq = 1.0 / base.powf((2 * d) as f64 / head_dim as f64);
+        for t in 0..seq_len {
+            freqs[[t, d]] = (t as f64 * freq) as f32;
+        }
+    }
+    // Build cos/sin cache, then truncate to bf16 and back to f32
+    // (matching Python which returns bf16)
+    let mut cache = Array3::<f32>::zeros((seq_len, half_dim, 2));
+    for t in 0..seq_len {
+        for d in 0..half_dim {
+            let angle = freqs[[t, d]];
+            let cos_val = bf16::from_f32(angle.cos()).to_f32();
+            let sin_val = bf16::from_f32(angle.sin()).to_f32();
+            cache[[t, d, 0]] = cos_val;
+            cache[[t, d, 1]] = sin_val;
+        }
+    }
+    cache
+}
+
+/// Apply rotary positional embeddings.
+/// x: [seq_len, n_heads, head_dim]
+/// freqs_cis: [seq_len, head_dim/2, 2]
+/// Returns: [seq_len, n_heads, head_dim]
+fn apply_rotary_emb(
+    x: &Array3<f32>,
+    freqs_cis: &Array3<f32>,
+) -> Array3<f32> {
+    let seq_len = x.shape()[0];
+    let n_heads = x.shape()[1];
+    let head_dim = x.shape()[2];
+    let half_dim = head_dim / 2;
+
+    let mut out = Array3::<f32>::zeros((seq_len, n_heads, head_dim));
+
+    for s in 0..seq_len {
+        for h in 0..n_heads {
+            for d in 0..half_dim {
+                let x0 = x[[s, h, 2 * d]];
+                let x1 = x[[s, h, 2 * d + 1]];
+                let cos = freqs_cis[[s, d, 0]];
+                let sin = freqs_cis[[s, d, 1]];
+                out[[s, h, 2 * d]] = x0 * cos - x1 * sin;
+                out[[s, h, 2 * d + 1]] = x1 * cos + x0 * sin;
+            }
+        }
+    }
+    out
+}
+
+/// Matrix multiply: [rows, inner] @ [inner, cols] -> [rows, cols]
+fn matmul(a: &Array2<f32>, b: &Array2<f32>) -> Array2<f32> {
+    a.dot(b)
+}
+
+/// Linear layer (no bias): output = input @ weight.T
+/// input: [seq_len, in_dim], weight: [out_dim, in_dim]
+/// output: [seq_len, out_dim]
+fn linear(input: &Array2<f32>, weight: &Array2<f32>) -> Array2<f32> {
+    matmul(input, &weight.t().to_owned())
+}
+
+/// SiLU activation: x * sigmoid(x)
+fn silu(x: &Array2<f32>) -> Array2<f32> {
+    x.mapv(|v| v * (1.0 / (1.0 + (-v).exp())))
+}
+
+/// GQA causal self-attention.
+/// q: [seq_len, n_head, head_dim]
+/// k: [seq_len, n_kv_head, head_dim]
+/// v: [seq_len, n_kv_head, head_dim]
+/// Returns: [seq_len, n_head * head_dim]
+fn gqa_causal_attention(
+    q: &Array3<f32>,
+    k: &Array3<f32>,
+    v: &Array3<f32>,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+) -> Array2<f32> {
+    let seq_len = q.shape()[0];
+    let gqa_ratio = n_head / n_kv_head;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    // Output: [seq_len, n_head * head_dim]
+    let mut out = Array2::<f32>::zeros((seq_len, n_head * head_dim));
+
+    for h in 0..n_head {
+        let kv_h = h / gqa_ratio; // which KV head this Q head maps to
+
+        // Compute attention scores: [seq_len, seq_len]
+        // For each query position, compute dot product with all key positions
+        let mut scores = Array2::<f32>::zeros((seq_len, seq_len));
+        for qi in 0..seq_len {
+            for ki in 0..seq_len {
+                if ki > qi {
+                    // Causal: future positions get -inf
+                    scores[[qi, ki]] = f32::NEG_INFINITY;
+                } else {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q[[qi, h, d]] * k[[ki, kv_h, d]];
+                    }
+                    scores[[qi, ki]] = dot * scale;
+                }
+            }
+        }
+
+        // Softmax per query position
+        for qi in 0..seq_len {
+            let max_score = scores
+                .row(qi)
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_exp = 0.0f32;
+            for ki in 0..seq_len {
+                let e = (scores[[qi, ki]] - max_score).exp();
+                scores[[qi, ki]] = e;
+                sum_exp += e;
+            }
+            for ki in 0..seq_len {
+                scores[[qi, ki]] /= sum_exp;
+            }
+        }
+
+        // Weighted sum of values
+        for qi in 0..seq_len {
+            for d in 0..head_dim {
+                let mut val = 0.0f32;
+                for ki in 0..seq_len {
+                    val += scores[[qi, ki]] * v[[ki, kv_h, d]];
+                }
+                out[[qi, h * head_dim + d]] = val;
+            }
+        }
+    }
+
+    out
+}
+
+// =====================================================================
+// Model weight loader
+// =====================================================================
+
+struct ModelBin {
+    model_path: PathBuf,
+    data_section_offset: u64,
+    manifest: HashMap<String, TensorInfo>,
+}
+
+impl ModelBin {
+    fn open(export_dir: &PathBuf) -> Self {
+        let model_path = export_dir.join("model.bin");
+        let model_file = fs::File::open(&model_path).expect("cannot open model.bin");
+        let mut reader = BufReader::new(model_file);
+
+        let header = read_bin_header(&mut reader);
+        let _index = read_bin_index(&mut reader, header.num_tensors);
+        let data_section_offset = reader.stream_position().expect("stream_position");
+
+        let manifest_path = export_dir.join("weights_manifest.json");
+        let manifest_text =
+            fs::read_to_string(&manifest_path).expect("cannot read weights_manifest.json");
+        let manifest: HashMap<String, TensorInfo> =
+            serde_json::from_str(&manifest_text).expect("bad manifest json");
+
+        println!(
+            "Loaded model.bin: {} tensors, data starts at byte {}",
+            manifest.len(),
+            data_section_offset
+        );
+
+        ModelBin {
+            model_path,
+            data_section_offset,
+            manifest,
+        }
+    }
+
+    /// Load a 1D tensor as Vec<f32>
+    fn load_1d(&self, name: &str) -> Array1<f32> {
+        let info = self
+            .manifest
+            .get(name)
+            .unwrap_or_else(|| panic!("tensor '{}' not found in manifest", name));
+        assert_eq!(info.shape.len(), 1, "{} is not 1D: {:?}", name, info.shape);
+        let n = info.shape[0];
+        let abs_offset = self.data_section_offset + info.offset;
+        let data = read_bf16_tensor(&self.model_path, abs_offset, n);
+        Array1::from(data)
+    }
+
+    /// Load raw bf16 bytes for a tensor (for GPU upload).
+    /// Returns (raw_bytes, shape).
+    fn load_raw_bf16(&self, name: &str) -> (Vec<u8>, Vec<usize>) {
+        let info = self
+            .manifest
+            .get(name)
+            .unwrap_or_else(|| panic!("tensor '{}' not found in manifest", name));
+        let num_elements: usize = info.shape.iter().product();
+        let abs_offset = self.data_section_offset + info.offset;
+        let bytes = read_raw_bf16_bytes(&self.model_path, abs_offset, num_elements);
+        (bytes, info.shape.clone())
+    }
+
+    /// Load a 2D tensor as Array2<f32>
+    fn load_2d(&self, name: &str) -> Array2<f32> {
+        let info = self
+            .manifest
+            .get(name)
+            .unwrap_or_else(|| panic!("tensor '{}' not found in manifest", name));
+        assert_eq!(info.shape.len(), 2, "{} is not 2D: {:?}", name, info.shape);
+        let rows = info.shape[0];
+        let cols = info.shape[1];
+        let n = rows * cols;
+        let abs_offset = self.data_section_offset + info.offset;
+        let data = read_bf16_tensor(&self.model_path, abs_offset, n);
+        Array2::from_shape_vec((rows, cols), data).expect("reshape failed")
+    }
+}
+
+// =====================================================================
+// Codec binary weight loader (f32 format)
+// =====================================================================
+
+struct CodecBin {
+    bin_path: PathBuf,
+    data_section_offset: u64,
+    manifest: HashMap<String, TensorInfo>,
+}
+
+impl CodecBin {
+    fn open(export_dir: &PathBuf) -> Self {
+        let bin_path = export_dir.join("codec.bin");
+        let bin_file = fs::File::open(&bin_path).expect("cannot open codec.bin");
+        let mut reader = BufReader::new(bin_file);
+
+        let header = read_bin_header(&mut reader);
+        let _index = read_bin_index(&mut reader, header.num_tensors);
+        let data_section_offset = reader.stream_position().expect("stream_position");
+
+        let manifest_path = export_dir.join("codec_manifest.json");
+        let manifest_text =
+            fs::read_to_string(&manifest_path).expect("cannot read codec_manifest.json");
+        let manifest: HashMap<String, TensorInfo> =
+            serde_json::from_str(&manifest_text).expect("bad manifest json");
+
+        println!(
+            "Loaded codec.bin: {} tensors, data starts at byte {}",
+            manifest.len(),
+            data_section_offset
+        );
+
+        CodecBin {
+            bin_path,
+            data_section_offset,
+            manifest,
+        }
+    }
+
+    /// Load a flat tensor as Vec<f32> with arbitrary shape
+    fn load_flat(&self, name: &str) -> (Vec<f32>, Vec<usize>) {
+        let info = self
+            .manifest
+            .get(name)
+            .unwrap_or_else(|| panic!("codec tensor '{}' not found in manifest", name));
+        let num_elements: usize = info.shape.iter().product();
+        let abs_offset = self.data_section_offset + info.offset;
+        let data = if info.dtype == "f32" {
+            read_f32_tensor(&self.bin_path, abs_offset, num_elements)
+        } else if info.dtype == "bf16" {
+            read_bf16_tensor(&self.bin_path, abs_offset, num_elements)
+        } else {
+            panic!("unsupported dtype '{}' for {}", info.dtype, name);
+        };
+        (data, info.shape.clone())
+    }
+
+    /// Load a 1D tensor (or squeeze a tensor whose non-trivial dim is 1D, e.g. [1, C, 1] -> [C])
+    fn load_1d(&self, name: &str) -> Vec<f32> {
+        let (data, shape) = self.load_flat(name);
+        // Allow shapes like [C], [1, C, 1], [C, 1, 1], etc.
+        let non_one_dims: Vec<usize> = shape.iter().filter(|&&d| d != 1).cloned().collect();
+        if non_one_dims.len() > 1 {
+            panic!("{} cannot be squeezed to 1D: {:?}", name, shape);
+        }
+        data
+    }
+
+    /// Load a 2D tensor as flat Vec<f32> with (rows, cols)
+    fn load_2d(&self, name: &str) -> (Vec<f32>, usize, usize) {
+        let (data, shape) = self.load_flat(name);
+        assert_eq!(shape.len(), 2, "{} is not 2D: {:?}", name, shape);
+        (data, shape[0], shape[1])
+    }
+
+    /// Load a 3D tensor as flat Vec<f32> with (d0, d1, d2)
+    fn load_3d(&self, name: &str) -> (Vec<f32>, usize, usize, usize) {
+        let (data, shape) = self.load_flat(name);
+        assert_eq!(shape.len(), 3, "{} is not 3D: {:?}", name, shape);
+        (data, shape[0], shape[1], shape[2])
+    }
+
+    fn has_tensor(&self, name: &str) -> bool {
+        self.manifest.contains_key(name)
+    }
+
+    fn tensor_shape(&self, name: &str) -> Vec<usize> {
+        self.manifest
+            .get(name)
+            .unwrap_or_else(|| panic!("codec tensor '{}' not found", name))
+            .shape
+            .clone()
+    }
+}
+
+// =====================================================================
+// Comparison helpers
+// =====================================================================
+
+fn compare_tensors(name: &str, computed: &[f32], reference: &[f32], tolerance: f32) -> bool {
+    assert_eq!(
+        computed.len(),
+        reference.len(),
+        "{}: size mismatch {} vs {}",
+        name,
+        computed.len(),
+        reference.len()
+    );
+    let mut max_diff: f32 = 0.0;
+    let mut sum_diff: f32 = 0.0;
+    let mut worst_idx = 0usize;
+    for i in 0..computed.len() {
+        let d = (computed[i] - reference[i]).abs();
+        sum_diff += d;
+        if d > max_diff {
+            max_diff = d;
+            worst_idx = i;
+        }
+    }
+    let mean_diff = sum_diff / computed.len() as f32;
+    let pass = max_diff < tolerance;
+
+    println!(
+        "  {}: max_diff={:.6e} mean_diff={:.6e} tol={:.1e} {}",
+        name,
+        max_diff,
+        mean_diff,
+        tolerance,
+        if pass { "PASS" } else { "FAIL" }
+    );
+
+    if !pass {
+        println!(
+            "    worst at [{}]: computed={:.6} ref={:.6} diff={:.6e}",
+            worst_idx, computed[worst_idx], reference[worst_idx], max_diff
+        );
+        // Print a few more
+        let mut indexed: Vec<(usize, f32)> = computed
+            .iter()
+            .zip(reference.iter())
+            .enumerate()
+            .map(|(i, (c, r))| (i, (c - r).abs()))
+            .collect();
+        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        for (idx, val) in indexed.iter().take(5) {
+            println!(
+                "    [{}] computed={:.6} ref={:.6} diff={:.6e}",
+                idx, computed[*idx], reference[*idx], val
+            );
+        }
+    }
+
+    pass
+}
+
+// =====================================================================
+// T1 mode (original matmul verification)
+// =====================================================================
+
+fn run_t1(export_dir: &PathBuf) {
+    println!("=== T1: Single matmul verification ===");
+
+    let model_path = export_dir.join("model.bin");
+    println!("Reading {}...", model_path.display());
+
+    let model_file = fs::File::open(&model_path).expect("cannot open model.bin");
+    let mut reader = BufReader::new(model_file);
+
+    let header = read_bin_header(&mut reader);
+    println!("Magic: OK (FISH)");
+    println!("Num tensors: {}", header.num_tensors);
+
+    let index = read_bin_index(&mut reader, header.num_tensors);
+    let data_section_offset = reader.stream_position().expect("stream_position");
+    println!("Data section starts at byte offset: {}", data_section_offset);
+
+    for (i, e) in index.iter().enumerate().take(5) {
+        println!(
+            "  [{}] {} shape={:?} dtype={} offset={}",
+            i, e.name, e.shape, e.dtype, e.offset
+        );
+    }
+    if index.len() > 5 {
+        println!("  ... and {} more", index.len() - 5);
+    }
+
+    let manifest_path = export_dir.join("weights_manifest.json");
+    let manifest_text =
+        fs::read_to_string(&manifest_path).expect("cannot read weights_manifest.json");
+    let manifest: HashMap<String, TensorInfo> =
+        serde_json::from_str(&manifest_text).expect("bad manifest json");
+    println!("Manifest: {} entries", manifest.len());
+
+    let weight_name_path = export_dir.join("test_weight_name.txt");
+    let weight_name: String = if weight_name_path.exists() {
+        let name = fs::read_to_string(&weight_name_path)
+            .expect("cannot read test_weight_name.txt")
+            .trim()
+            .to_string();
+        println!("Weight name (from test_weight_name.txt): {}", name);
+        name
+    } else {
+        println!("test_weight_name.txt not found, scanning manifest for layer-0 Q proj...");
+        let candidates: Vec<&String> = manifest
+            .keys()
+            .filter(|k| {
+                let kl = k.to_lowercase();
+                (kl.contains("layers.0.") || kl.contains("layer.0."))
+                    && (kl.contains("wq") || kl.contains("q_proj") || kl.contains("query"))
+                    && !kl.contains("bias")
+            })
+            .collect();
+        if candidates.is_empty() {
+            eprintln!("ERROR: no layer-0 Q projection weight found in manifest keys:");
+            for k in manifest.keys() {
+                eprintln!("  {}", k);
+            }
+            std::process::exit(1);
+        }
+        let name = candidates[0].clone();
+        println!("Auto-detected weight: {}", name);
+        name
+    };
+
+    let info = manifest.get(&weight_name).unwrap_or_else(|| {
+        eprintln!(
+            "Weight '{}' not found in manifest. Available keys:",
+            weight_name
+        );
+        for k in manifest.keys() {
+            eprintln!("  {}", k);
+        }
+        std::process::exit(1);
+    });
+    println!(
+        "Weight info: shape={:?} dtype={} offset={} size_bytes={}",
+        info.shape, info.dtype, info.offset, info.size_bytes
+    );
+
+    let rows = info.shape[0];
+    let cols = info.shape[1];
+    let num_elements = rows * cols;
+    println!(
+        "Loading weight matrix [{} x {}] ({} elements)...",
+        rows, cols, num_elements
+    );
+
+    let abs_offset = data_section_offset + info.offset;
+    let weight_f32 = read_bf16_tensor(&model_path, abs_offset, num_elements);
+    assert_eq!(weight_f32.len(), num_elements);
+
+    let weight_flat = ndarray::Array1::from(weight_f32);
+    let weight: Array2<f32> = weight_flat
+        .into_shape((rows, cols))
+        .expect("reshape weight failed");
+
+    println!(
+        "Weight loaded. Sample [0,0..4]: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        weight[[0, 0]],
+        weight[[0, 1]],
+        weight[[0, 2]],
+        weight[[0, 3]]
+    );
+
+    let input_path = export_dir.join("test_input.npy");
+    println!("Loading {}...", input_path.display());
+    let input_f32 = read_f32_npy(&input_path);
+    println!("Input shape: [{}]", input_f32.len());
+
+    assert_eq!(
+        input_f32.len(),
+        cols,
+        "Input dim {} does not match weight cols {}",
+        input_f32.len(),
+        cols
+    );
+
+    let input_vec = ndarray::Array1::from(input_f32);
+
+    println!("Computing matmul [{} x {}] @ [{}]...", rows, cols, cols);
+    let computed_output = weight.dot(&input_vec);
+    assert_eq!(computed_output.len(), rows);
+
+    println!(
+        "Computed output sample [0..4]: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        computed_output[0], computed_output[1], computed_output[2], computed_output[3]
+    );
+
+    let output_path = export_dir.join("test_output.npy");
+    println!("Loading {}...", output_path.display());
+    let ref_output_f32 = read_f32_npy(&output_path);
+    println!("Reference output shape: [{}]", ref_output_f32.len());
+
+    assert_eq!(
+        ref_output_f32.len(),
+        rows,
+        "Reference output dim {} does not match expected {}",
+        ref_output_f32.len(),
+        rows
+    );
+
+    let pass = compare_tensors("T1 matmul", computed_output.as_slice().unwrap(), &ref_output_f32, 1e-3);
+
+    if pass {
+        println!("T1 Result: PASS");
+    } else {
+        println!("T1 Result: FAIL");
+        std::process::exit(1);
+    }
+}
+
+// =====================================================================
+// T2 mode (single layer verification)
+// =====================================================================
+
+// Model config constants (from config.json)
+const DIM: usize = 1024;
+const N_HEAD: usize = 16;
+const N_LOCAL_HEADS: usize = 8;
+const HEAD_DIM: usize = 128;
+const INTERMEDIATE_SIZE: usize = 3072;
+const ROPE_BASE: f64 = 1_000_000.0;
+const NORM_EPS: f32 = 1e-6;
+const SEQ_LEN: usize = 4;
+
+fn run_t2(export_dir: &PathBuf) {
+    println!("=== T2: Single transformer layer verification ===");
+    println!("Config: dim={} n_head={} n_kv_head={} head_dim={}", DIM, N_HEAD, N_LOCAL_HEADS, HEAD_DIM);
+    println!("        intermediate_size={} rope_base={} norm_eps={}", INTERMEDIATE_SIZE, ROPE_BASE, NORM_EPS);
+    println!("        seq_len={}", SEQ_LEN);
+    println!();
+
+    // --- Load model weights ---
+    let model = ModelBin::open(export_dir);
+
+    println!("Loading layer 0 weights...");
+    let attn_norm_w = model.load_1d("layers.0.attention_norm.weight");
+    let wqkv = model.load_2d("layers.0.attention.wqkv.weight");
+    let q_norm_w = model.load_1d("layers.0.attention.q_norm.weight");
+    let k_norm_w = model.load_1d("layers.0.attention.k_norm.weight");
+    let wo = model.load_2d("layers.0.attention.wo.weight");
+    let ffn_norm_w = model.load_1d("layers.0.ffn_norm.weight");
+    let w1 = model.load_2d("layers.0.feed_forward.w1.weight");
+    let w3 = model.load_2d("layers.0.feed_forward.w3.weight");
+    let w2 = model.load_2d("layers.0.feed_forward.w2.weight");
+
+    println!("  wqkv: [{}, {}]", wqkv.nrows(), wqkv.ncols());
+    println!("  wo: [{}, {}]", wo.nrows(), wo.ncols());
+    println!("  w1: [{}, {}]", w1.nrows(), w1.ncols());
+    println!("  w2: [{}, {}]", w2.nrows(), w2.ncols());
+    println!("  w3: [{}, {}]", w3.nrows(), w3.ncols());
+    println!();
+
+    // --- Load oracle tensors ---
+    let t2_dir = export_dir.join("t2");
+    let input = read_f32_npy_2d(&t2_dir.join("t2_input.npy"), SEQ_LEN, DIM);
+    let ref_post_attn_norm = read_f32_npy(&t2_dir.join("t2_post_attn_norm.npy"));
+    let ref_qkv = read_f32_npy(&t2_dir.join("t2_qkv.npy"));
+    let ref_post_attn = read_f32_npy(&t2_dir.join("t2_post_attn.npy"));
+    let ref_post_ffn = read_f32_npy(&t2_dir.join("t2_post_ffn.npy"));
+
+    println!("Oracle tensors loaded.");
+    println!(
+        "  input sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        input[[0, 0]], input[[0, 1]], input[[0, 2]], input[[0, 3]]
+    );
+    println!();
+
+    let mut all_pass = true;
+
+    // ========== ATTENTION ==========
+
+    // 1. RMSNorm before attention
+    println!("Step 1: attention RMSNorm");
+    let x_norm = rms_norm(&input, &attn_norm_w, NORM_EPS);
+    println!(
+        "  computed sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        x_norm[[0, 0]], x_norm[[0, 1]], x_norm[[0, 2]], x_norm[[0, 3]]
+    );
+    all_pass &= compare_tensors(
+        "post_attn_norm",
+        x_norm.as_slice().unwrap(),
+        &ref_post_attn_norm,
+        1e-3,
+    );
+
+    // 2. Fused QKV projection: output = x_norm @ wqkv.T
+    println!("Step 2: QKV projection");
+    let qkv = linear(&x_norm, &wqkv);
+    println!(
+        "  computed sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        qkv[[0, 0]], qkv[[0, 1]], qkv[[0, 2]], qkv[[0, 3]]
+    );
+    all_pass &= compare_tensors("qkv", qkv.as_slice().unwrap(), &ref_qkv, 1e-2);
+
+    // 3. Split into Q, K, V
+    println!("Step 3: Split Q/K/V");
+    let q_size = N_HEAD * HEAD_DIM; // 2048
+    let kv_size = N_LOCAL_HEADS * HEAD_DIM; // 1024
+
+    // q: [seq_len, 2048], k: [seq_len, 1024], v: [seq_len, 1024]
+    let q_flat = qkv.slice(s![.., 0..q_size]).to_owned();
+    let k_flat = qkv.slice(s![.., q_size..q_size + kv_size]).to_owned();
+    let v_flat = qkv
+        .slice(s![.., q_size + kv_size..q_size + 2 * kv_size])
+        .to_owned();
+
+    // Reshape to [seq_len, n_heads, head_dim]
+    let q_3d = q_flat
+        .into_shape((SEQ_LEN, N_HEAD, HEAD_DIM))
+        .expect("reshape q");
+    let k_3d = k_flat
+        .into_shape((SEQ_LEN, N_LOCAL_HEADS, HEAD_DIM))
+        .expect("reshape k");
+    let v_3d = v_flat
+        .into_shape((SEQ_LEN, N_LOCAL_HEADS, HEAD_DIM))
+        .expect("reshape v");
+
+    // 4. QK norm (per-head RMSNorm)
+    println!("Step 4: QK norm");
+    let q_normed = per_head_rms_norm(&q_3d, &q_norm_w, NORM_EPS);
+    let k_normed = per_head_rms_norm(&k_3d, &k_norm_w, NORM_EPS);
+    println!(
+        "  Q normed sample [0,0,0..4]: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        q_normed[[0, 0, 0]],
+        q_normed[[0, 0, 1]],
+        q_normed[[0, 0, 2]],
+        q_normed[[0, 0, 3]]
+    );
+
+    // 5. RoPE
+    println!("Step 5: RoPE");
+    let freqs_cis = precompute_freqs_cis(SEQ_LEN, HEAD_DIM, ROPE_BASE);
+
+    // Debug: compare freqs_cis with oracle
+    let ref_freqs_path = t2_dir.join("t2_freqs_cis.npy");
+    if ref_freqs_path.exists() {
+        let ref_freqs = read_f32_npy(&ref_freqs_path);
+        let our_freqs: Vec<f32> = freqs_cis.iter().cloned().collect();
+        compare_tensors("freqs_cis", &our_freqs, &ref_freqs, 1e-3);
+    }
+
+    let q_rope = apply_rotary_emb(&q_normed, &freqs_cis);
+    let k_rope = apply_rotary_emb(&k_normed, &freqs_cis);
+    println!(
+        "  Q post-rope [0,0,0..4]: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        q_rope[[0, 0, 0]],
+        q_rope[[0, 0, 1]],
+        q_rope[[0, 0, 2]],
+        q_rope[[0, 0, 3]]
+    );
+
+    // Compare Q rope with oracle
+    let ref_q_rope_path = t2_dir.join("t2_q_rope.npy");
+    if ref_q_rope_path.exists() {
+        let ref_q_rope = read_f32_npy(&ref_q_rope_path);
+        let our_q_rope: Vec<f32> = q_rope.iter().cloned().collect();
+        compare_tensors("q_rope", &our_q_rope, &ref_q_rope, 1e-2);
+    }
+
+    // 6. GQA Causal Attention
+    println!("Step 6: GQA causal attention");
+    let attn_out = gqa_causal_attention(&q_rope, &k_rope, &v_3d, N_HEAD, N_LOCAL_HEADS, HEAD_DIM);
+    // attn_out: [seq_len, n_head * head_dim] = [4, 2048]
+    println!(
+        "  attn_out sample [0,0..4]: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        attn_out[[0, 0]], attn_out[[0, 1]], attn_out[[0, 2]], attn_out[[0, 3]]
+    );
+
+    // 7. Output projection: wo @ attn_out
+    println!("Step 7: Output projection + residual");
+    let proj = linear(&attn_out, &wo); // [seq_len, dim]
+
+    // 8. Residual
+    let h = &input + &proj;
+    println!(
+        "  post_attn sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        h[[0, 0]], h[[0, 1]], h[[0, 2]], h[[0, 3]]
+    );
+    all_pass &= compare_tensors("post_attn", h.as_slice().unwrap(), &ref_post_attn, 1e-2);
+
+    // ========== FFN ==========
+
+    // 9. RMSNorm before FFN
+    println!("Step 9: FFN RMSNorm");
+    let h_norm = rms_norm(&h, &ffn_norm_w, NORM_EPS);
+
+    // 10. SwiGLU: w2(silu(w1(x)) * w3(x))
+    println!("Step 10: SwiGLU FFN + residual");
+    let gate = silu(&linear(&h_norm, &w1));
+    let up = linear(&h_norm, &w3);
+    let gate_up = &gate * &up;
+    let ffn_out = linear(&gate_up, &w2);
+
+    // 11. Residual
+    let out = &h + &ffn_out;
+    println!(
+        "  post_ffn sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        out[[0, 0]], out[[0, 1]], out[[0, 2]], out[[0, 3]]
+    );
+    all_pass &= compare_tensors("post_ffn", out.as_slice().unwrap(), &ref_post_ffn, 1e-2);
+
+    // ========== Final result ==========
+    println!();
+    if all_pass {
+        println!("=== T2 Result: ALL PASS ===");
+    } else {
+        println!("=== T2 Result: SOME CHECKS FAILED ===");
+        std::process::exit(1);
+    }
+}
+
+// =====================================================================
+// T3 mode: full 28-layer forward pass verification
+// =====================================================================
+
+const N_LAYERS: usize = 28;
+const VOCAB_SIZE: usize = 155776;
+
+/// Layer weights for a single transformer layer
+struct LayerWeights {
+    attn_norm_w: Array1<f32>,
+    wqkv: Array2<f32>,
+    q_norm_w: Array1<f32>,
+    k_norm_w: Array1<f32>,
+    wo: Array2<f32>,
+    ffn_norm_w: Array1<f32>,
+    w1: Array2<f32>,
+    w3: Array2<f32>,
+    w2: Array2<f32>,
+}
+
+/// Run a single transformer layer (reuses T2 logic).
+/// x: [seq_len, dim], returns [seq_len, dim]
+fn run_layer(
+    x: &Array2<f32>,
+    weights: &LayerWeights,
+    freqs_cis: &Array3<f32>,
+) -> Array2<f32> {
+    let seq_len = x.nrows();
+
+    // ========== ATTENTION ==========
+
+    // 1. RMSNorm before attention
+    let x_norm = rms_norm(x, &weights.attn_norm_w, NORM_EPS);
+
+    // 2. Fused QKV projection
+    let qkv = linear(&x_norm, &weights.wqkv);
+
+    // 3. Split Q, K, V
+    let q_size = N_HEAD * HEAD_DIM; // 2048
+    let kv_size = N_LOCAL_HEADS * HEAD_DIM; // 1024
+
+    let q_flat = qkv.slice(s![.., 0..q_size]).to_owned();
+    let k_flat = qkv.slice(s![.., q_size..q_size + kv_size]).to_owned();
+    let v_flat = qkv.slice(s![.., q_size + kv_size..q_size + 2 * kv_size]).to_owned();
+
+    // Reshape to [seq_len, n_heads, head_dim]
+    let q_3d = q_flat.into_shape((seq_len, N_HEAD, HEAD_DIM)).expect("reshape q");
+    let k_3d = k_flat.into_shape((seq_len, N_LOCAL_HEADS, HEAD_DIM)).expect("reshape k");
+    let v_3d = v_flat.into_shape((seq_len, N_LOCAL_HEADS, HEAD_DIM)).expect("reshape v");
+
+    // 4. QK norm
+    let q_normed = per_head_rms_norm(&q_3d, &weights.q_norm_w, NORM_EPS);
+    let k_normed = per_head_rms_norm(&k_3d, &weights.k_norm_w, NORM_EPS);
+
+    // 5. RoPE
+    let q_rope = apply_rotary_emb(&q_normed, freqs_cis);
+    let k_rope = apply_rotary_emb(&k_normed, freqs_cis);
+
+    // 6. GQA Causal Attention
+    let attn_out = gqa_causal_attention(&q_rope, &k_rope, &v_3d, N_HEAD, N_LOCAL_HEADS, HEAD_DIM);
+
+    // 7. Output projection + residual
+    let proj = linear(&attn_out, &weights.wo);
+    let h = x + &proj;
+
+    // ========== FFN ==========
+
+    // 8. RMSNorm before FFN
+    let h_norm = rms_norm(&h, &weights.ffn_norm_w, NORM_EPS);
+
+    // 9. SwiGLU + residual
+    let gate = silu(&linear(&h_norm, &weights.w1));
+    let up = linear(&h_norm, &weights.w3);
+    let gate_up = &gate * &up;
+    let ffn_out = linear(&gate_up, &weights.w2);
+
+    &h + &ffn_out
+}
+
+fn run_t3(export_dir: &PathBuf) {
+    println!("=== T3: Full 28-layer forward pass verification ===");
+    println!(
+        "Config: dim={} n_head={} n_kv_head={} head_dim={}",
+        DIM, N_HEAD, N_LOCAL_HEADS, HEAD_DIM
+    );
+    println!(
+        "        intermediate_size={} rope_base={} norm_eps={}",
+        INTERMEDIATE_SIZE, ROPE_BASE, NORM_EPS
+    );
+    println!("        n_layers={} vocab_size={}", N_LAYERS, VOCAB_SIZE);
+    println!();
+
+    // --- Load model ---
+    let model = ModelBin::open(export_dir);
+
+    // --- Load token IDs from oracle ---
+    let t3_dir = export_dir.join("t3");
+    let token_ids = read_i64_npy(&t3_dir.join("t3_token_ids.npy"));
+    let seq_len = token_ids.len();
+    println!("Token IDs ({} tokens): {:?}", seq_len, token_ids);
+
+    // --- Load oracle reference data ---
+    let ref_post_embedding = read_f32_npy(&t3_dir.join("t3_post_embedding.npy"));
+    let ref_post_norm = read_f32_npy(&t3_dir.join("t3_post_norm.npy"));
+    let ref_logits = read_f32_npy(&t3_dir.join("t3_logits.npy"));
+    let ref_top_tokens = read_i64_npy(&t3_dir.join("t3_top_tokens.npy"));
+
+    // Load optional layer checkpoints
+    let ref_post_layer_0 = {
+        let p = t3_dir.join("t3_post_layer_0.npy");
+        if p.exists() { Some(read_f32_npy(&p)) } else { None }
+    };
+    let ref_post_layer_13 = {
+        let p = t3_dir.join("t3_post_layer_13.npy");
+        if p.exists() { Some(read_f32_npy(&p)) } else { None }
+    };
+    let ref_post_layer_27 = {
+        let p = t3_dir.join("t3_post_layer_27.npy");
+        if p.exists() { Some(read_f32_npy(&p)) } else { None }
+    };
+
+    println!("Oracle data loaded.");
+    println!("  ref_post_embedding: {} elements", ref_post_embedding.len());
+    println!("  ref_post_norm: {} elements", ref_post_norm.len());
+    println!("  ref_logits: {} elements", ref_logits.len());
+    println!("  ref_top_tokens: {:?}", ref_top_tokens);
+    println!();
+
+    let mut all_pass = true;
+
+    // ========== EMBEDDING ==========
+    println!("Step 0: Embedding lookup");
+    let embeddings = model.load_2d("embeddings.weight"); // [155776, 1024]
+    println!(
+        "  embeddings shape: [{}, {}]",
+        embeddings.nrows(),
+        embeddings.ncols()
+    );
+
+    // Build x: [seq_len, 1024] by indexing into embeddings
+    let mut x = Array2::<f32>::zeros((seq_len, DIM));
+    for (i, &tid) in token_ids.iter().enumerate() {
+        let tid = tid as usize;
+        assert!(
+            tid < embeddings.nrows(),
+            "token_id {} out of range (vocab_size={})",
+            tid,
+            embeddings.nrows()
+        );
+        for j in 0..DIM {
+            x[[i, j]] = embeddings[[tid, j]];
+        }
+    }
+    // Free embeddings to save memory
+    drop(embeddings);
+
+    println!(
+        "  Post embedding sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        x[[0, 0]], x[[0, 1]], x[[0, 2]], x[[0, 3]]
+    );
+    all_pass &= compare_tensors(
+        "post_embedding",
+        x.as_slice().unwrap(),
+        &ref_post_embedding,
+        1e-5,
+    );
+
+    // ========== PRECOMPUTE ROPE ==========
+    let freqs_cis = precompute_freqs_cis(seq_len, HEAD_DIM, ROPE_BASE);
+
+    // ========== 28 TRANSFORMER LAYERS ==========
+    println!("\nRunning 28 transformer layers...");
+
+    for layer_idx in 0..N_LAYERS {
+        print!("  Layer {}...", layer_idx);
+
+        // Load layer weights
+        let prefix = format!("layers.{}.", layer_idx);
+        let weights = LayerWeights {
+            attn_norm_w: model.load_1d(&format!("{}attention_norm.weight", prefix)),
+            wqkv: model.load_2d(&format!("{}attention.wqkv.weight", prefix)),
+            q_norm_w: model.load_1d(&format!("{}attention.q_norm.weight", prefix)),
+            k_norm_w: model.load_1d(&format!("{}attention.k_norm.weight", prefix)),
+            wo: model.load_2d(&format!("{}attention.wo.weight", prefix)),
+            ffn_norm_w: model.load_1d(&format!("{}ffn_norm.weight", prefix)),
+            w1: model.load_2d(&format!("{}feed_forward.w1.weight", prefix)),
+            w3: model.load_2d(&format!("{}feed_forward.w3.weight", prefix)),
+            w2: model.load_2d(&format!("{}feed_forward.w2.weight", prefix)),
+        };
+
+        x = run_layer(&x, &weights, &freqs_cis);
+
+        println!(
+            " sample=[{:.4}, {:.4}, {:.4}, {:.4}]",
+            x[[0, 0]], x[[0, 1]], x[[0, 2]], x[[0, 3]]
+        );
+
+        // Compare against oracle checkpoints
+        match layer_idx {
+            0 => {
+                if let Some(ref ref_data) = ref_post_layer_0 {
+                    // Allow tolerance to grow slightly through layers
+                    all_pass &= compare_tensors(
+                        "post_layer_0",
+                        x.as_slice().unwrap(),
+                        ref_data,
+                        5e-2,
+                    );
+                }
+            }
+            13 => {
+                if let Some(ref ref_data) = ref_post_layer_13 {
+                    all_pass &= compare_tensors(
+                        "post_layer_13",
+                        x.as_slice().unwrap(),
+                        ref_data,
+                        5e-1,
+                    );
+                }
+            }
+            27 => {
+                if let Some(ref ref_data) = ref_post_layer_27 {
+                    all_pass &= compare_tensors(
+                        "post_layer_27",
+                        x.as_slice().unwrap(),
+                        ref_data,
+                        5.0,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ========== FINAL NORM ==========
+    println!("\nStep: Final RMSNorm");
+    let norm_w = model.load_1d("norm.weight");
+    let x_normed = rms_norm(&x, &norm_w, NORM_EPS);
+    println!(
+        "  Post norm sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        x_normed[[0, 0]], x_normed[[0, 1]], x_normed[[0, 2]], x_normed[[0, 3]]
+    );
+    all_pass &= compare_tensors(
+        "post_norm",
+        x_normed.as_slice().unwrap(),
+        &ref_post_norm,
+        5.0,
+    );
+
+    // ========== OUTPUT PROJECTION ==========
+    println!("\nStep: Output projection (logits for last position)");
+    let output_w = model.load_2d("output.weight"); // [155776, 1024]
+    println!(
+        "  output.weight shape: [{}, {}]",
+        output_w.nrows(),
+        output_w.ncols()
+    );
+
+    // Extract last position: x_last = x_normed[seq_len-1, :] -> [1024]
+    let x_last = x_normed.row(seq_len - 1).to_owned();
+
+    // logits = output_w @ x_last -> [155776]
+    let logits = output_w.dot(&x_last);
+    println!(
+        "  Logits sample [0..4]: [{:.4}, {:.4}, {:.4}, {:.4}]",
+        logits[0], logits[1], logits[2], logits[3]
+    );
+
+    // Compare logits
+    // Use a looser tolerance for the full logits since errors accumulate across 28 layers
+    // The key gate is top-1 token matching
+    compare_tensors("logits", logits.as_slice().unwrap(), &ref_logits, 50.0);
+
+    // ========== TOP-K TOKENS ==========
+    println!("\nStep: Top-10 token comparison");
+
+    // Find top-10 tokens by logit value
+    let mut indexed_logits: Vec<(usize, f32)> =
+        logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+    indexed_logits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+    let top_k = 10;
+    let our_top: Vec<i64> = indexed_logits.iter().take(top_k).map(|(i, _)| *i as i64).collect();
+
+    println!("  Rust top-{top_k}:");
+    for (rank, &(idx, val)) in indexed_logits.iter().take(top_k).enumerate() {
+        println!("    #{}: token_id={} logit={:.4}", rank + 1, idx, val);
+    }
+
+    println!("  Oracle top-{top_k}:");
+    for (rank, &tid) in ref_top_tokens.iter().take(top_k).enumerate() {
+        let ref_logit = ref_logits[tid as usize];
+        println!("    #{}: token_id={} logit={:.4}", rank + 1, tid, ref_logit);
+    }
+
+    // Gate: top-1 must match
+    let top1_match = our_top[0] == ref_top_tokens[0];
+    println!(
+        "\n  Top-1 match: Rust={} Oracle={} {}",
+        our_top[0],
+        ref_top_tokens[0],
+        if top1_match { "PASS" } else { "FAIL" }
+    );
+
+    // Count how many of oracle's top-10 appear in our top-10
+    let mut overlap = 0;
+    for &ref_tid in ref_top_tokens.iter().take(top_k) {
+        if our_top.contains(&ref_tid) {
+            overlap += 1;
+        }
+    }
+    println!(
+        "  Top-10 overlap: {}/{} {}",
+        overlap,
+        top_k,
+        if overlap >= 7 { "GOOD" } else { "WEAK" }
+    );
+
+    all_pass &= top1_match;
+
+    // ========== FINAL RESULT ==========
+    println!();
+    if all_pass {
+        println!("=== T3 Result: ALL PASS ===");
+    } else {
+        println!("=== T3 Result: SOME CHECKS FAILED ===");
+        std::process::exit(1);
+    }
+}
+
+// =====================================================================
+// T4 mode: Metal GPU-accelerated forward pass verification
+// =====================================================================
+
+/// Metal shader source (embedded at compile time)
+const METAL_SHADER_SOURCE: &str = include_str!("../shaders/kernels.metal");
+
+/// GPU context holding Metal device, queue, and compiled pipelines
+struct GpuContext {
+    device: metal::Device,
+    queue: metal::CommandQueue,
+    matvec_pipeline: metal::ComputePipelineState,
+    rms_norm_pipeline: metal::ComputePipelineState,
+    silu_mul_pipeline: metal::ComputePipelineState,
+    rope_pipeline: metal::ComputePipelineState,
+}
+
+impl GpuContext {
+    fn new() -> Self {
+        let device = metal::Device::system_default().expect("No Metal device found");
+        println!("  Metal device: {}", device.name());
+        let queue = device.new_command_queue();
+
+        // Compile shaders
+        let opts = metal::CompileOptions::new();
+        let library = device
+            .new_library_with_source(METAL_SHADER_SOURCE, &opts)
+            .expect("Failed to compile Metal shaders");
+
+        let make_pipeline = |name: &str| -> metal::ComputePipelineState {
+            let func = library
+                .get_function(name, None)
+                .unwrap_or_else(|e| panic!("Shader function '{}' not found: {}", name, e));
+            let pipeline = device
+                .new_compute_pipeline_state_with_function(&func)
+                .unwrap_or_else(|e| panic!("Pipeline for '{}' failed: {}", name, e));
+            println!(
+                "    {} pipeline: max_threads_per_tg={}, thread_exec_width={}",
+                name,
+                pipeline.max_total_threads_per_threadgroup(),
+                pipeline.thread_execution_width()
+            );
+            pipeline
+        };
+
+        let matvec_pipeline = make_pipeline("bf16_matvec");
+        let rms_norm_pipeline = make_pipeline("rms_norm");
+        let silu_mul_pipeline = make_pipeline("silu_mul");
+        let rope_pipeline = make_pipeline("rope");
+
+        GpuContext {
+            device,
+            queue,
+            matvec_pipeline,
+            rms_norm_pipeline,
+            silu_mul_pipeline,
+            rope_pipeline,
+        }
+    }
+
+    /// Upload raw bytes to a GPU buffer (shared storage mode).
+    fn upload_bytes(&self, data: &[u8]) -> metal::Buffer {
+        self.device.new_buffer_with_data(
+            data.as_ptr() as *const std::ffi::c_void,
+            data.len() as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        )
+    }
+
+    /// Upload f32 slice to a GPU buffer.
+    fn upload_f32(&self, data: &[f32]) -> metal::Buffer {
+        let byte_len = (data.len() * std::mem::size_of::<f32>()) as u64;
+        self.device.new_buffer_with_data(
+            data.as_ptr() as *const std::ffi::c_void,
+            byte_len,
+            metal::MTLResourceOptions::StorageModeShared,
+        )
+    }
+
+    /// Allocate an output buffer of given size in bytes.
+    fn alloc_buffer(&self, size_bytes: u64) -> metal::Buffer {
+        self.device.new_buffer(
+            size_bytes,
+            metal::MTLResourceOptions::StorageModeShared,
+        )
+    }
+
+    /// Read f32 data back from a GPU buffer.
+    fn read_f32(&self, buffer: &metal::Buffer, count: usize) -> Vec<f32> {
+        let ptr = buffer.contents() as *const f32;
+        let slice = unsafe { std::slice::from_raw_parts(ptr, count) };
+        slice.to_vec()
+    }
+
+    /// Run bf16 matvec on GPU: W[M,K] @ x[K] -> y[M]
+    /// w_buf contains raw bf16 (half) data, x_buf contains f32 data.
+    fn gpu_matvec(
+        &self,
+        w_buf: &metal::Buffer,
+        x_buf: &metal::Buffer,
+        y_buf: &metal::Buffer,
+        m: u32,
+        k: u32,
+    ) {
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.matvec_pipeline);
+        enc.set_buffer(0, Some(w_buf), 0);
+        enc.set_buffer(1, Some(x_buf), 0);
+        enc.set_buffer(2, Some(y_buf), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<u32>() as u64,
+            &m as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<u32>() as u64,
+            &k as *const u32 as *const std::ffi::c_void,
+        );
+
+        let threads_per_group = std::cmp::min(m as u64, 256);
+        let num_groups = (m as u64 + threads_per_group - 1) / threads_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    /// Run RMSNorm on GPU: y = x * rsqrt(mean(x*x) + eps) * weight
+    /// x: [num_rows, N], weight: [N], y: [num_rows, N]
+    fn gpu_rms_norm(
+        &self,
+        x_buf: &metal::Buffer,
+        w_buf: &metal::Buffer,
+        y_buf: &metal::Buffer,
+        num_rows: u32,
+        n: u32,
+        eps: f32,
+    ) {
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.rms_norm_pipeline);
+        enc.set_buffer(0, Some(x_buf), 0);
+        enc.set_buffer(1, Some(w_buf), 0);
+        enc.set_buffer(2, Some(y_buf), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<u32>() as u64,
+            &n as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<f32>() as u64,
+            &eps as *const f32 as *const std::ffi::c_void,
+        );
+
+        // One threadgroup per row, 256 threads per group
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_rows as u64, 1, 1),
+            metal::MTLSize::new(256, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    /// Run SiLU * mul on GPU: y = silu(a) * b
+    fn gpu_silu_mul(
+        &self,
+        a_buf: &metal::Buffer,
+        b_buf: &metal::Buffer,
+        y_buf: &metal::Buffer,
+        n: u32,
+    ) {
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.silu_mul_pipeline);
+        enc.set_buffer(0, Some(a_buf), 0);
+        enc.set_buffer(1, Some(b_buf), 0);
+        enc.set_buffer(2, Some(y_buf), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<u32>() as u64,
+            &n as *const u32 as *const std::ffi::c_void,
+        );
+
+        let threads_per_group = std::cmp::min(n as u64, 256);
+        let num_groups = (n as u64 + threads_per_group - 1) / threads_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    /// Run RoPE on GPU.
+    /// x: [seq_len, n_heads, head_dim], freqs_cis: [seq_len, half_dim, 2]
+    fn gpu_rope(
+        &self,
+        x_buf: &metal::Buffer,
+        freqs_buf: &metal::Buffer,
+        y_buf: &metal::Buffer,
+        seq_len: u32,
+        n_heads: u32,
+        head_dim: u32,
+    ) {
+        let half_dim = head_dim / 2;
+        let total = seq_len * n_heads * half_dim;
+
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.rope_pipeline);
+        enc.set_buffer(0, Some(x_buf), 0);
+        enc.set_buffer(1, Some(freqs_buf), 0);
+        enc.set_buffer(2, Some(y_buf), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<u32>() as u64,
+            &seq_len as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<u32>() as u64,
+            &n_heads as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<u32>() as u64,
+            &head_dim as *const u32 as *const std::ffi::c_void,
+        );
+
+        let threads_per_group = std::cmp::min(total as u64, 256);
+        let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    /// Run a full bf16 matvec and return result as Vec<f32>.
+    /// Convenience function: uploads x, dispatches, reads back y.
+    /// w_gpu must already be on GPU.
+    fn matvec_f32(
+        &self,
+        w_gpu: &metal::Buffer,
+        x: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Vec<f32> {
+        let x_buf = self.upload_f32(x);
+        let y_buf = self.alloc_buffer((m * 4) as u64);
+        self.gpu_matvec(&w_gpu, &x_buf, &y_buf, m as u32, k as u32);
+        self.read_f32(&y_buf, m)
+    }
+}
+
+/// GPU weight buffers for one transformer layer.
+struct GpuLayerWeights {
+    wqkv: metal::Buffer,       // [4096, 1024] bf16
+    wo: metal::Buffer,         // [1024, 2048] bf16
+    w1: metal::Buffer,         // [3072, 1024] bf16
+    w3: metal::Buffer,         // [3072, 1024] bf16
+    w2: metal::Buffer,         // [1024, 3072] bf16
+    attn_norm_w: metal::Buffer, // [1024] f32 (converted from bf16)
+    ffn_norm_w: metal::Buffer,  // [1024] f32
+    q_norm_w: Vec<f32>,         // [128] - kept on CPU for per-head norm
+    k_norm_w: Vec<f32>,         // [128] - kept on CPU for per-head norm
+}
+
+/// Run a single transformer layer using GPU matvec + GPU RMSNorm + GPU SiLU
+/// + GPU RoPE + CPU attention.
+/// x: [seq_len, DIM] as flat f32 on CPU.
+/// Returns the updated x on CPU.
+fn run_layer_gpu(
+    gpu: &GpuContext,
+    x: &Array2<f32>,
+    gw: &GpuLayerWeights,
+    _freqs_cis: &Array3<f32>,
+    freqs_gpu: &metal::Buffer,
+) -> Array2<f32> {
+    let seq_len = x.nrows();
+
+    // ========== ATTENTION ==========
+
+    // 1. RMSNorm before attention (GPU)
+    let x_flat = x.as_slice().unwrap();
+    let x_buf = gpu.upload_f32(x_flat);
+    let norm_out_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &x_buf,
+        &gw.attn_norm_w,
+        &norm_out_buf,
+        seq_len as u32,
+        DIM as u32,
+        NORM_EPS,
+    );
+
+    // 2. Fused QKV projection (GPU matvec per row)
+    // wqkv is [4096, 1024], we need x_norm[s,:] @ wqkv.T for each s
+    // That's wqkv @ x_norm[s,:] for each s (since linear = input @ weight.T)
+    // Actually: linear(input, weight) = input @ weight.T
+    //   input[s,:] is [1024], weight is [4096, 1024]
+    //   output[s,:] = weight @ input[s,:] which is [4096]
+    // So for each row s, we do matvec with wqkv[4096, 1024] @ x_norm_row[1024] -> [4096]
+    let x_norm_data = gpu.read_f32(&norm_out_buf, seq_len * DIM);
+    let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM; // 4096
+
+    let mut qkv_flat = vec![0.0f32; seq_len * qkv_out_size];
+    for s in 0..seq_len {
+        let row_start = s * DIM;
+        let row_end = row_start + DIM;
+        let row_result = gpu.matvec_f32(
+            &gw.wqkv,
+            &x_norm_data[row_start..row_end],
+            qkv_out_size,
+            DIM,
+        );
+        qkv_flat[s * qkv_out_size..(s + 1) * qkv_out_size].copy_from_slice(&row_result);
+    }
+
+    // 3. Split Q, K, V
+    let q_size = N_HEAD * HEAD_DIM; // 2048
+    let kv_size = N_LOCAL_HEADS * HEAD_DIM; // 1024
+
+    let mut q_3d = Array3::<f32>::zeros((seq_len, N_HEAD, HEAD_DIM));
+    let mut k_3d = Array3::<f32>::zeros((seq_len, N_LOCAL_HEADS, HEAD_DIM));
+    let mut v_3d = Array3::<f32>::zeros((seq_len, N_LOCAL_HEADS, HEAD_DIM));
+
+    for s in 0..seq_len {
+        let base = s * qkv_out_size;
+        for i in 0..q_size {
+            let h = i / HEAD_DIM;
+            let d = i % HEAD_DIM;
+            q_3d[[s, h, d]] = qkv_flat[base + i];
+        }
+        for i in 0..kv_size {
+            let h = i / HEAD_DIM;
+            let d = i % HEAD_DIM;
+            k_3d[[s, h, d]] = qkv_flat[base + q_size + i];
+            v_3d[[s, h, d]] = qkv_flat[base + q_size + kv_size + i];
+        }
+    }
+
+    // 4. QK norm (per-head RMSNorm) - stay on CPU since it's cheap and per-head
+    let q_normed = per_head_rms_norm(&q_3d, &Array1::from(gw.q_norm_w.clone()), NORM_EPS);
+    let k_normed = per_head_rms_norm(&k_3d, &Array1::from(gw.k_norm_w.clone()), NORM_EPS);
+
+    // 5. RoPE (GPU)
+    let q_flat: Vec<f32> = q_normed.iter().cloned().collect();
+    let k_flat_data: Vec<f32> = k_normed.iter().cloned().collect();
+
+    let q_buf = gpu.upload_f32(&q_flat);
+    let k_buf = gpu.upload_f32(&k_flat_data);
+    let q_rope_buf = gpu.alloc_buffer((seq_len * N_HEAD * HEAD_DIM * 4) as u64);
+    let k_rope_buf = gpu.alloc_buffer((seq_len * N_LOCAL_HEADS * HEAD_DIM * 4) as u64);
+
+    gpu.gpu_rope(
+        &q_buf,
+        freqs_gpu,
+        &q_rope_buf,
+        seq_len as u32,
+        N_HEAD as u32,
+        HEAD_DIM as u32,
+    );
+    gpu.gpu_rope(
+        &k_buf,
+        freqs_gpu,
+        &k_rope_buf,
+        seq_len as u32,
+        N_LOCAL_HEADS as u32,
+        HEAD_DIM as u32,
+    );
+
+    let q_rope_data = gpu.read_f32(&q_rope_buf, seq_len * N_HEAD * HEAD_DIM);
+    let k_rope_data = gpu.read_f32(&k_rope_buf, seq_len * N_LOCAL_HEADS * HEAD_DIM);
+
+    let q_rope = Array3::from_shape_vec((seq_len, N_HEAD, HEAD_DIM), q_rope_data)
+        .expect("reshape q_rope");
+    let k_rope = Array3::from_shape_vec((seq_len, N_LOCAL_HEADS, HEAD_DIM), k_rope_data)
+        .expect("reshape k_rope");
+
+    // 6. GQA Causal Attention (CPU - most complex, small seq_len)
+    let attn_out = gqa_causal_attention(&q_rope, &k_rope, &v_3d, N_HEAD, N_LOCAL_HEADS, HEAD_DIM);
+
+    // 7. Output projection (GPU matvec) + residual
+    // wo is [1024, 2048], attn_out[s,:] is [2048]
+    // linear(attn_out, wo) = attn_out @ wo.T = for each s: wo @ attn_out[s,:]
+    let attn_flat = attn_out.as_slice().unwrap();
+    let attn_cols = N_HEAD * HEAD_DIM; // 2048
+    let mut proj = Array2::<f32>::zeros((seq_len, DIM));
+    for s in 0..seq_len {
+        let row_start = s * attn_cols;
+        let row_end = row_start + attn_cols;
+        let row_result = gpu.matvec_f32(&gw.wo, &attn_flat[row_start..row_end], DIM, attn_cols);
+        for j in 0..DIM {
+            proj[[s, j]] = row_result[j];
+        }
+    }
+
+    let h = x + &proj;
+
+    // ========== FFN ==========
+
+    // 8. RMSNorm before FFN (GPU)
+    let h_flat = h.as_slice().unwrap();
+    let h_buf = gpu.upload_f32(h_flat);
+    let h_norm_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &h_buf,
+        &gw.ffn_norm_w,
+        &h_norm_buf,
+        seq_len as u32,
+        DIM as u32,
+        NORM_EPS,
+    );
+    let h_norm_data = gpu.read_f32(&h_norm_buf, seq_len * DIM);
+
+    // 9. SwiGLU (GPU matvec + GPU silu_mul)
+    // gate = silu(w1 @ h_norm[s,:]) for each s, w1 is [3072, 1024]
+    // up = w3 @ h_norm[s,:] for each s, w3 is [3072, 1024]
+    let mut gate_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
+    let mut up_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
+
+    for s in 0..seq_len {
+        let row_start = s * DIM;
+        let row_end = row_start + DIM;
+        let gate_row = gpu.matvec_f32(&gw.w1, &h_norm_data[row_start..row_end], INTERMEDIATE_SIZE, DIM);
+        let up_row = gpu.matvec_f32(&gw.w3, &h_norm_data[row_start..row_end], INTERMEDIATE_SIZE, DIM);
+        gate_flat[s * INTERMEDIATE_SIZE..(s + 1) * INTERMEDIATE_SIZE].copy_from_slice(&gate_row);
+        up_flat[s * INTERMEDIATE_SIZE..(s + 1) * INTERMEDIATE_SIZE].copy_from_slice(&up_row);
+    }
+
+    // silu(gate) * up (GPU)
+    let total_intermediate = (seq_len * INTERMEDIATE_SIZE) as u32;
+    let gate_buf = gpu.upload_f32(&gate_flat);
+    let up_buf = gpu.upload_f32(&up_flat);
+    let gate_up_buf = gpu.alloc_buffer((seq_len * INTERMEDIATE_SIZE * 4) as u64);
+    gpu.gpu_silu_mul(&gate_buf, &up_buf, &gate_up_buf, total_intermediate);
+    let gate_up_data = gpu.read_f32(&gate_up_buf, seq_len * INTERMEDIATE_SIZE);
+
+    // w2 @ gate_up[s,:] for each s, w2 is [1024, 3072]
+    let mut ffn_out = Array2::<f32>::zeros((seq_len, DIM));
+    for s in 0..seq_len {
+        let row_start = s * INTERMEDIATE_SIZE;
+        let row_end = row_start + INTERMEDIATE_SIZE;
+        let ffn_row = gpu.matvec_f32(&gw.w2, &gate_up_data[row_start..row_end], DIM, INTERMEDIATE_SIZE);
+        for j in 0..DIM {
+            ffn_out[[s, j]] = ffn_row[j];
+        }
+    }
+
+    // 10. Residual
+    &h + &ffn_out
+}
+
+fn run_t4(export_dir: &PathBuf) {
+    println!("=== T4: Metal GPU-accelerated forward pass verification ===");
+    println!(
+        "Config: dim={} n_head={} n_kv_head={} head_dim={}",
+        DIM, N_HEAD, N_LOCAL_HEADS, HEAD_DIM
+    );
+    println!(
+        "        intermediate_size={} rope_base={} norm_eps={}",
+        INTERMEDIATE_SIZE, ROPE_BASE, NORM_EPS
+    );
+    println!("        n_layers={} vocab_size={}", N_LAYERS, VOCAB_SIZE);
+    println!();
+
+    // ========== INITIALIZE GPU ==========
+    println!("Step 0: Initialize Metal GPU");
+    let gpu_init_start = Instant::now();
+    let gpu = GpuContext::new();
+    println!(
+        "  GPU initialized in {:.1}ms",
+        gpu_init_start.elapsed().as_secs_f64() * 1000.0
+    );
+    println!();
+
+    // ========== LOAD MODEL AND ORACLE ==========
+    let model = ModelBin::open(export_dir);
+
+    let t3_dir = export_dir.join("t3");
+    let token_ids = read_i64_npy(&t3_dir.join("t3_token_ids.npy"));
+    let seq_len = token_ids.len();
+    println!("Token IDs ({} tokens): {:?}", seq_len, token_ids);
+
+    let ref_post_embedding = read_f32_npy(&t3_dir.join("t3_post_embedding.npy"));
+    let ref_post_norm = read_f32_npy(&t3_dir.join("t3_post_norm.npy"));
+    let ref_logits = read_f32_npy(&t3_dir.join("t3_logits.npy"));
+    let ref_top_tokens = read_i64_npy(&t3_dir.join("t3_top_tokens.npy"));
+
+    let ref_post_layer_0 = {
+        let p = t3_dir.join("t3_post_layer_0.npy");
+        if p.exists() { Some(read_f32_npy(&p)) } else { None }
+    };
+    let ref_post_layer_13 = {
+        let p = t3_dir.join("t3_post_layer_13.npy");
+        if p.exists() { Some(read_f32_npy(&p)) } else { None }
+    };
+    let ref_post_layer_27 = {
+        let p = t3_dir.join("t3_post_layer_27.npy");
+        if p.exists() { Some(read_f32_npy(&p)) } else { None }
+    };
+
+    println!("Oracle data loaded.");
+    println!("  ref_top_tokens: {:?}", ref_top_tokens);
+    println!();
+
+    let mut all_pass = true;
+
+    // ========== EMBEDDING (CPU - it's just a table lookup) ==========
+    println!("Step 1: Embedding lookup");
+    let embeddings = model.load_2d("embeddings.weight");
+
+    let mut x = Array2::<f32>::zeros((seq_len, DIM));
+    for (i, &tid) in token_ids.iter().enumerate() {
+        let tid = tid as usize;
+        assert!(tid < embeddings.nrows());
+        for j in 0..DIM {
+            x[[i, j]] = embeddings[[tid, j]];
+        }
+    }
+    drop(embeddings);
+
+    all_pass &= compare_tensors(
+        "post_embedding",
+        x.as_slice().unwrap(),
+        &ref_post_embedding,
+        1e-5,
+    );
+
+    // ========== PRECOMPUTE ROPE ==========
+    let freqs_cis = precompute_freqs_cis(seq_len, HEAD_DIM, ROPE_BASE);
+    let freqs_flat: Vec<f32> = freqs_cis.iter().cloned().collect();
+    let freqs_gpu = gpu.upload_f32(&freqs_flat);
+
+    // ========== UPLOAD LAYER WEIGHTS TO GPU ==========
+    println!("\nUploading weights to GPU...");
+    let upload_start = Instant::now();
+
+    let mut gpu_layers: Vec<GpuLayerWeights> = Vec::with_capacity(N_LAYERS);
+    for layer_idx in 0..N_LAYERS {
+        let prefix = format!("layers.{}.", layer_idx);
+
+        // Load bf16 weights directly to GPU
+        let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix));
+        let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));
+        let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));
+        let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));
+        let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));
+
+        // Norm weights need to be f32 for the GPU RMSNorm kernel
+        let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix));
+        let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix));
+        let q_norm_w = model.load_1d(&format!("{}attention.q_norm.weight", prefix));
+        let k_norm_w = model.load_1d(&format!("{}attention.k_norm.weight", prefix));
+
+        gpu_layers.push(GpuLayerWeights {
+            wqkv: gpu.upload_bytes(&wqkv_bytes),
+            wo: gpu.upload_bytes(&wo_bytes),
+            w1: gpu.upload_bytes(&w1_bytes),
+            w3: gpu.upload_bytes(&w3_bytes),
+            w2: gpu.upload_bytes(&w2_bytes),
+            attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+            ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+            q_norm_w: q_norm_w.to_vec(),
+            k_norm_w: k_norm_w.to_vec(),
+        });
+
+        if layer_idx % 7 == 0 || layer_idx == N_LAYERS - 1 {
+            print!("  Layer {} uploaded\n", layer_idx);
+        }
+    }
+    println!(
+        "  All {} layers uploaded in {:.1}ms",
+        N_LAYERS,
+        upload_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // ========== 28 TRANSFORMER LAYERS (GPU) ==========
+    println!("\nRunning 28 transformer layers on GPU...");
+    let layers_start = Instant::now();
+
+    for layer_idx in 0..N_LAYERS {
+        let layer_start = Instant::now();
+
+        x = run_layer_gpu(&gpu, &x, &gpu_layers[layer_idx], &freqs_cis, &freqs_gpu);
+
+        let layer_ms = layer_start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  Layer {} ({:.1}ms) sample=[{:.4}, {:.4}, {:.4}, {:.4}]",
+            layer_idx,
+            layer_ms,
+            x[[0, 0]], x[[0, 1]], x[[0, 2]], x[[0, 3]]
+        );
+
+        // Compare against oracle checkpoints
+        match layer_idx {
+            0 => {
+                if let Some(ref ref_data) = ref_post_layer_0 {
+                    all_pass &= compare_tensors(
+                        "post_layer_0",
+                        x.as_slice().unwrap(),
+                        ref_data,
+                        5e-2,
+                    );
+                }
+            }
+            13 => {
+                if let Some(ref ref_data) = ref_post_layer_13 {
+                    all_pass &= compare_tensors(
+                        "post_layer_13",
+                        x.as_slice().unwrap(),
+                        ref_data,
+                        5e-1,
+                    );
+                }
+            }
+            27 => {
+                if let Some(ref ref_data) = ref_post_layer_27 {
+                    all_pass &= compare_tensors(
+                        "post_layer_27",
+                        x.as_slice().unwrap(),
+                        ref_data,
+                        5.0,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let layers_ms = layers_start.elapsed().as_secs_f64() * 1000.0;
+    println!("  28 layers completed in {:.1}ms ({:.1}ms/layer)", layers_ms, layers_ms / 28.0);
+
+    // ========== FINAL NORM (GPU) ==========
+    println!("\nStep: Final RMSNorm (GPU)");
+    let norm_w = model.load_1d("norm.weight");
+    let norm_w_buf = gpu.upload_f32(norm_w.as_slice().unwrap());
+    let x_buf = gpu.upload_f32(x.as_slice().unwrap());
+    let x_normed_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &x_buf,
+        &norm_w_buf,
+        &x_normed_buf,
+        seq_len as u32,
+        DIM as u32,
+        NORM_EPS,
+    );
+    let x_normed_data = gpu.read_f32(&x_normed_buf, seq_len * DIM);
+    let x_normed = Array2::from_shape_vec((seq_len, DIM), x_normed_data).expect("reshape normed");
+
+    println!(
+        "  Post norm sample: [{:.6}, {:.6}, {:.6}, {:.6}]",
+        x_normed[[0, 0]], x_normed[[0, 1]], x_normed[[0, 2]], x_normed[[0, 3]]
+    );
+    all_pass &= compare_tensors(
+        "post_norm",
+        x_normed.as_slice().unwrap(),
+        &ref_post_norm,
+        5.0,
+    );
+
+    // ========== OUTPUT PROJECTION (GPU) ==========
+    println!("\nStep: Output projection (GPU matvec, logits for last position)");
+    let (output_w_bytes, output_w_shape) = model.load_raw_bf16("output.weight");
+    let output_w_buf = gpu.upload_bytes(&output_w_bytes);
+    let out_m = output_w_shape[0]; // 155776
+    let out_k = output_w_shape[1]; // 1024
+    println!("  output.weight shape: [{}, {}]", out_m, out_k);
+
+    // Extract last position
+    let x_last: Vec<f32> = x_normed.row(seq_len - 1).to_vec();
+
+    let logit_start = Instant::now();
+    let logits = gpu.matvec_f32(&output_w_buf, &x_last, out_m, out_k);
+    let logit_ms = logit_start.elapsed().as_secs_f64() * 1000.0;
+    println!("  Output projection ({} x {} matvec) in {:.1}ms", out_m, out_k, logit_ms);
+
+    println!(
+        "  Logits sample [0..4]: [{:.4}, {:.4}, {:.4}, {:.4}]",
+        logits[0], logits[1], logits[2], logits[3]
+    );
+
+    compare_tensors("logits", &logits, &ref_logits, 50.0);
+
+    // ========== TOP-K TOKENS ==========
+    println!("\nStep: Top-10 token comparison");
+
+    let mut indexed_logits: Vec<(usize, f32)> =
+        logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+    indexed_logits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+    let top_k = 10;
+    let our_top: Vec<i64> = indexed_logits.iter().take(top_k).map(|(i, _)| *i as i64).collect();
+
+    println!("  GPU top-{top_k}:");
+    for (rank, &(idx, val)) in indexed_logits.iter().take(top_k).enumerate() {
+        println!("    #{}: token_id={} logit={:.4}", rank + 1, idx, val);
+    }
+
+    println!("  Oracle top-{top_k}:");
+    for (rank, &tid) in ref_top_tokens.iter().take(top_k).enumerate() {
+        let ref_logit = ref_logits[tid as usize];
+        println!("    #{}: token_id={} logit={:.4}", rank + 1, tid, ref_logit);
+    }
+
+    let top1_match = our_top[0] == ref_top_tokens[0];
+    println!(
+        "\n  Top-1 match: GPU={} Oracle={} {}",
+        our_top[0],
+        ref_top_tokens[0],
+        if top1_match { "PASS" } else { "FAIL" }
+    );
+
+    let mut overlap = 0;
+    for &ref_tid in ref_top_tokens.iter().take(top_k) {
+        if our_top.contains(&ref_tid) {
+            overlap += 1;
+        }
+    }
+    println!(
+        "  Top-10 overlap: {}/{} {}",
+        overlap,
+        top_k,
+        if overlap >= 7 { "GOOD" } else { "WEAK" }
+    );
+
+    all_pass &= top1_match;
+
+    // ========== FINAL RESULT ==========
+    println!();
+    if all_pass {
+        println!("=== T4 Result: ALL PASS ===");
+    } else {
+        println!("=== T4 Result: SOME CHECKS FAILED ===");
+        std::process::exit(1);
+    }
+}
+
+// =====================================================================
+// T5 mode: Fast AR (codebook generation) verification
+// =====================================================================
+
+// Fast AR config constants
+const FAST_DIM: usize = 1024;
+const FAST_N_HEAD: usize = 16;
+const FAST_N_LOCAL_HEADS: usize = 8;
+const FAST_HEAD_DIM: usize = 64;
+const FAST_INTERMEDIATE_SIZE: usize = 3072;
+const N_FAST_LAYERS: usize = 4;
+const CODEBOOK_SIZE: usize = 4096;
+const NUM_CODEBOOKS: usize = 10;
+const SEMANTIC_BEGIN_ID: i64 = 151658;
+
+/// GPU weight buffers for one fast transformer layer.
+struct GpuFastLayerWeights {
+    wqkv: metal::Buffer,        // [2048, 1024] bf16
+    wo: metal::Buffer,          // [1024, 1024] bf16
+    w1: metal::Buffer,          // [3072, 1024] bf16
+    w3: metal::Buffer,          // [3072, 1024] bf16
+    w2: metal::Buffer,          // [1024, 3072] bf16
+    attn_norm_w: metal::Buffer, // [1024] f32
+    ffn_norm_w: metal::Buffer,  // [1024] f32
+    // No q_norm / k_norm for fast layers (fast_attention_qk_norm=false)
+}
+
+/// KV cache for one fast layer: stores K and V for all positions processed so far.
+/// Shape: [n_kv_heads, max_seq_len, head_dim] stored as flat f32.
+struct FastKvCache {
+    k: Vec<f32>, // [FAST_N_LOCAL_HEADS, NUM_CODEBOOKS, FAST_HEAD_DIM]
+    v: Vec<f32>, // same
+}
+
+impl FastKvCache {
+    fn new() -> Self {
+        let size = FAST_N_LOCAL_HEADS * NUM_CODEBOOKS * FAST_HEAD_DIM;
+        FastKvCache {
+            k: vec![0.0f32; size],
+            v: vec![0.0f32; size],
+        }
+    }
+
+    #[allow(dead_code)]
+    fn clear(&mut self) {
+        self.k.iter_mut().for_each(|x| *x = 0.0);
+        self.v.iter_mut().for_each(|x| *x = 0.0);
+    }
+
+    /// Store K/V vectors at the given position.
+    /// k_new: [FAST_N_LOCAL_HEADS * FAST_HEAD_DIM]
+    /// v_new: [FAST_N_LOCAL_HEADS * FAST_HEAD_DIM]
+    fn update(&mut self, pos: usize, k_new: &[f32], v_new: &[f32]) {
+        for h in 0..FAST_N_LOCAL_HEADS {
+            for d in 0..FAST_HEAD_DIM {
+                let cache_idx = h * NUM_CODEBOOKS * FAST_HEAD_DIM + pos * FAST_HEAD_DIM + d;
+                let new_idx = h * FAST_HEAD_DIM + d;
+                self.k[cache_idx] = k_new[new_idx];
+                self.v[cache_idx] = v_new[new_idx];
+            }
+        }
+    }
+}
+
+/// Run one fast transformer layer step with KV cache.
+/// x: [1, FAST_DIM] as flat f32 (single token)
+/// Returns: [1, FAST_DIM] as flat f32
+fn run_fast_layer_step_gpu(
+    gpu: &GpuContext,
+    x: &[f32],           // [FAST_DIM]
+    gw: &GpuFastLayerWeights,
+    freqs_cis_at_pos: &[f32], // [FAST_HEAD_DIM/2, 2] = [32, 2] = 64 floats
+    kv_cache: &mut FastKvCache,
+    pos: usize,
+) -> Vec<f32> {
+    // 1. RMSNorm before attention (GPU)
+    let x_buf = gpu.upload_f32(x);
+    let norm_out_buf = gpu.alloc_buffer((FAST_DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &x_buf,
+        &gw.attn_norm_w,
+        &norm_out_buf,
+        1,  // single row
+        FAST_DIM as u32,
+        NORM_EPS,
+    );
+    let x_norm = gpu.read_f32(&norm_out_buf, FAST_DIM);
+
+    // 2. QKV projection (GPU matvec)
+    // wqkv is [2048, 1024], output is [2048]
+    let fast_qkv_size = FAST_N_HEAD * FAST_HEAD_DIM + 2 * FAST_N_LOCAL_HEADS * FAST_HEAD_DIM; // 2048
+    let qkv = gpu.matvec_f32(&gw.wqkv, &x_norm, fast_qkv_size, FAST_DIM);
+
+    // 3. Split Q, K, V
+    let q_size = FAST_N_HEAD * FAST_HEAD_DIM;       // 1024
+    let kv_size = FAST_N_LOCAL_HEADS * FAST_HEAD_DIM; // 512
+
+    let q_flat = &qkv[0..q_size];
+    let k_flat = &qkv[q_size..q_size + kv_size];
+    let v_flat = &qkv[q_size + kv_size..q_size + 2 * kv_size];
+
+    // No QK norm for fast layers
+
+    // 4. RoPE (GPU) - for single position
+    // q: [1, FAST_N_HEAD, FAST_HEAD_DIM], freqs: [1, FAST_HEAD_DIM/2, 2]
+    let freqs_buf = gpu.upload_f32(freqs_cis_at_pos);
+
+    let q_buf_rope = gpu.upload_f32(q_flat);
+    let q_rope_buf = gpu.alloc_buffer((q_size * 4) as u64);
+    gpu.gpu_rope(
+        &q_buf_rope,
+        &freqs_buf,
+        &q_rope_buf,
+        1, // seq_len=1
+        FAST_N_HEAD as u32,
+        FAST_HEAD_DIM as u32,
+    );
+    let q_rope = gpu.read_f32(&q_rope_buf, q_size);
+
+    let k_buf_rope = gpu.upload_f32(k_flat);
+    let k_rope_buf = gpu.alloc_buffer((kv_size * 4) as u64);
+    gpu.gpu_rope(
+        &k_buf_rope,
+        &freqs_buf,
+        &k_rope_buf,
+        1,
+        FAST_N_LOCAL_HEADS as u32,
+        FAST_HEAD_DIM as u32,
+    );
+    let k_rope = gpu.read_f32(&k_rope_buf, kv_size);
+
+    // 5. Update KV cache with new K, V
+    kv_cache.update(pos, &k_rope, v_flat);
+
+    // 6. Attention: Q @ K^T * scale -> softmax -> @ V
+    // q: [FAST_N_HEAD, FAST_HEAD_DIM], attending to positions 0..=pos
+    let gqa_ratio = FAST_N_HEAD / FAST_N_LOCAL_HEADS;
+    let scale = 1.0 / (FAST_HEAD_DIM as f32).sqrt();
+    let kv_len = pos + 1;
+
+    let mut attn_out = vec![0.0f32; FAST_N_HEAD * FAST_HEAD_DIM];
+
+    for h in 0..FAST_N_HEAD {
+        let kv_h = h / gqa_ratio;
+
+        // Compute attention scores for this head: [kv_len]
+        let mut scores = vec![0.0f32; kv_len];
+        for ki in 0..kv_len {
+            let mut dot = 0.0f32;
+            for d in 0..FAST_HEAD_DIM {
+                let q_val = q_rope[h * FAST_HEAD_DIM + d];
+                let k_val = kv_cache.k[kv_h * NUM_CODEBOOKS * FAST_HEAD_DIM + ki * FAST_HEAD_DIM + d];
+                dot += q_val * k_val;
+            }
+            scores[ki] = dot * scale;
+        }
+
+        // Softmax
+        let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_exp = 0.0f32;
+        for s in scores.iter_mut() {
+            *s = (*s - max_score).exp();
+            sum_exp += *s;
+        }
+        for s in scores.iter_mut() {
+            *s /= sum_exp;
+        }
+
+        // Weighted sum of V
+        for d in 0..FAST_HEAD_DIM {
+            let mut val = 0.0f32;
+            for ki in 0..kv_len {
+                val += scores[ki] * kv_cache.v[kv_h * NUM_CODEBOOKS * FAST_HEAD_DIM + ki * FAST_HEAD_DIM + d];
+            }
+            attn_out[h * FAST_HEAD_DIM + d] = val;
+        }
+    }
+
+    // 7. Output projection (GPU matvec): wo[1024, 1024] @ attn_out[1024] -> [1024]
+    let proj = gpu.matvec_f32(&gw.wo, &attn_out, FAST_DIM, FAST_N_HEAD * FAST_HEAD_DIM);
+
+    // 8. Residual
+    let mut h: Vec<f32> = x.iter().zip(proj.iter()).map(|(a, b)| a + b).collect();
+
+    // ========== FFN ==========
+
+    // 9. RMSNorm (GPU)
+    let h_buf = gpu.upload_f32(&h);
+    let h_norm_buf = gpu.alloc_buffer((FAST_DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &h_buf,
+        &gw.ffn_norm_w,
+        &h_norm_buf,
+        1,
+        FAST_DIM as u32,
+        NORM_EPS,
+    );
+    let h_norm = gpu.read_f32(&h_norm_buf, FAST_DIM);
+
+    // 10. SwiGLU (GPU)
+    let gate = gpu.matvec_f32(&gw.w1, &h_norm, FAST_INTERMEDIATE_SIZE, FAST_DIM);
+    let up = gpu.matvec_f32(&gw.w3, &h_norm, FAST_INTERMEDIATE_SIZE, FAST_DIM);
+
+    let gate_buf = gpu.upload_f32(&gate);
+    let up_buf = gpu.upload_f32(&up);
+    let gate_up_buf = gpu.alloc_buffer((FAST_INTERMEDIATE_SIZE * 4) as u64);
+    gpu.gpu_silu_mul(&gate_buf, &up_buf, &gate_up_buf, FAST_INTERMEDIATE_SIZE as u32);
+    let gate_up = gpu.read_f32(&gate_up_buf, FAST_INTERMEDIATE_SIZE);
+
+    let ffn_out = gpu.matvec_f32(&gw.w2, &gate_up, FAST_DIM, FAST_INTERMEDIATE_SIZE);
+
+    // 11. Residual
+    for i in 0..FAST_DIM {
+        h[i] += ffn_out[i];
+    }
+
+    h
+}
+
+fn run_t5(export_dir: &PathBuf) {
+    println!("=== T5: Fast AR (codebook generation) verification ===");
+    println!(
+        "Fast AR config: fast_dim={} fast_n_head={} fast_n_kv_head={} fast_head_dim={}",
+        FAST_DIM, FAST_N_HEAD, FAST_N_LOCAL_HEADS, FAST_HEAD_DIM
+    );
+    println!(
+        "                fast_intermediate={} n_fast_layers={} codebook_size={} num_codebooks={}",
+        FAST_INTERMEDIATE_SIZE, N_FAST_LAYERS, CODEBOOK_SIZE, NUM_CODEBOOKS
+    );
+    println!("                fast_qk_norm=false");
+    println!();
+
+    // ========== INITIALIZE GPU ==========
+    println!("Step 0: Initialize Metal GPU");
+    let gpu_init_start = Instant::now();
+    let gpu = GpuContext::new();
+    println!(
+        "  GPU initialized in {:.1}ms",
+        gpu_init_start.elapsed().as_secs_f64() * 1000.0
+    );
+    println!();
+
+    // ========== LOAD MODEL ==========
+    let model = ModelBin::open(export_dir);
+
+    // ========== LOAD ORACLE DATA ==========
+    let t3_dir = export_dir.join("t3");
+    let t5_dir = export_dir.join("t5");
+
+    let token_ids = read_i64_npy(&t3_dir.join("t3_token_ids.npy"));
+    let seq_len = token_ids.len();
+    println!("Token IDs ({} tokens): {:?}", seq_len, token_ids);
+
+    // Load T5 oracle data
+    let ref_slow_hidden = read_f32_npy(&t5_dir.join("t5_slow_hidden.npy"));
+    let ref_codebook_indices = read_i64_npy(&t5_dir.join("t5_codebook_indices.npy"));
+    let ref_slow_argmax = read_i64_npy(&t5_dir.join("t5_slow_argmax.npy"));
+
+    println!("Oracle data loaded.");
+    println!("  ref_slow_argmax: {}", ref_slow_argmax[0]);
+    println!("  ref_codebook_indices: {:?}", ref_codebook_indices);
+    println!();
+
+    let mut all_pass = true;
+
+    // ========== SLOW AR FORWARD PASS (reuse T4 GPU pipeline) ==========
+    println!("=== Phase 1: Slow AR forward pass (28 layers, GPU) ===");
+
+    // Embedding
+    let embeddings = model.load_2d("embeddings.weight");
+    let mut x = Array2::<f32>::zeros((seq_len, DIM));
+    for (i, &tid) in token_ids.iter().enumerate() {
+        let tid = tid as usize;
+        for j in 0..DIM {
+            x[[i, j]] = embeddings[[tid, j]];
+        }
+    }
+    drop(embeddings);
+
+    // Upload slow AR layer weights to GPU
+    let freqs_cis = precompute_freqs_cis(seq_len, HEAD_DIM, ROPE_BASE);
+    let freqs_flat: Vec<f32> = freqs_cis.iter().cloned().collect();
+    let freqs_gpu = gpu.upload_f32(&freqs_flat);
+
+    println!("Uploading slow AR weights to GPU...");
+    let upload_start = Instant::now();
+
+    let mut gpu_layers: Vec<GpuLayerWeights> = Vec::with_capacity(N_LAYERS);
+    for layer_idx in 0..N_LAYERS {
+        let prefix = format!("layers.{}.", layer_idx);
+
+        let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix));
+        let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));
+        let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));
+        let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));
+        let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));
+
+        let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix));
+        let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix));
+        let q_norm_w = model.load_1d(&format!("{}attention.q_norm.weight", prefix));
+        let k_norm_w = model.load_1d(&format!("{}attention.k_norm.weight", prefix));
+
+        gpu_layers.push(GpuLayerWeights {
+            wqkv: gpu.upload_bytes(&wqkv_bytes),
+            wo: gpu.upload_bytes(&wo_bytes),
+            w1: gpu.upload_bytes(&w1_bytes),
+            w3: gpu.upload_bytes(&w3_bytes),
+            w2: gpu.upload_bytes(&w2_bytes),
+            attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+            ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+            q_norm_w: q_norm_w.to_vec(),
+            k_norm_w: k_norm_w.to_vec(),
+        });
+    }
+    println!(
+        "  Slow AR weights uploaded in {:.1}ms",
+        upload_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Run 28 slow AR layers
+    println!("Running 28 slow AR layers...");
+    let slow_start = Instant::now();
+    for layer_idx in 0..N_LAYERS {
+        x = run_layer_gpu(&gpu, &x, &gpu_layers[layer_idx], &freqs_cis, &freqs_gpu);
+        if layer_idx % 7 == 0 || layer_idx == N_LAYERS - 1 {
+            println!(
+                "  Layer {} sample=[{:.4}, {:.4}, {:.4}, {:.4}]",
+                layer_idx, x[[0, 0]], x[[0, 1]], x[[0, 2]], x[[0, 3]]
+            );
+        }
+    }
+    let slow_ms = slow_start.elapsed().as_secs_f64() * 1000.0;
+    println!("  Slow AR completed in {:.1}ms", slow_ms);
+
+    // Extract hidden state at last position (pre-norm, since norm_fastlayer_input=false)
+    let slow_hidden: Vec<f32> = x.row(seq_len - 1).to_vec();
+    println!(
+        "\n  Slow hidden sample: [{:.4}, {:.4}, {:.4}, {:.4}]",
+        slow_hidden[0], slow_hidden[1], slow_hidden[2], slow_hidden[3]
+    );
+
+    // Compare slow hidden with oracle
+    all_pass &= compare_tensors(
+        "slow_hidden",
+        &slow_hidden,
+        &ref_slow_hidden,
+        5.0, // accumulated error over 28 layers
+    );
+
+    // Compute slow AR logits: final norm + output projection
+    let norm_w = model.load_1d("norm.weight");
+    let norm_w_buf = gpu.upload_f32(norm_w.as_slice().unwrap());
+    let slow_hidden_buf = gpu.upload_f32(&slow_hidden);
+    let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+    gpu.gpu_rms_norm(&slow_hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+    let slow_hidden_normed = gpu.read_f32(&normed_buf, DIM);
+
+    let (output_w_bytes, _) = model.load_raw_bf16("output.weight");
+    let output_w_buf = gpu.upload_bytes(&output_w_bytes);
+    let slow_logits = gpu.matvec_f32(&output_w_buf, &slow_hidden_normed, VOCAB_SIZE, DIM);
+
+    // Argmax
+    let slow_argmax = slow_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0 as i64;
+
+    println!("  Slow AR argmax: {}", slow_argmax);
+    let argmax_match = slow_argmax == ref_slow_argmax[0];
+    println!(
+        "  Slow argmax match: Rust={} Oracle={} {}",
+        slow_argmax,
+        ref_slow_argmax[0],
+        if argmax_match { "PASS" } else { "FAIL" }
+    );
+    all_pass &= argmax_match;
+
+    // Free slow AR GPU weights
+    drop(gpu_layers);
+    drop(output_w_buf);
+
+    // ========== FAST AR ==========
+    println!("\n=== Phase 2: Fast AR (10 codebook steps, GPU) ===");
+
+    // Upload fast AR weights
+    println!("Uploading fast AR weights to GPU...");
+    let fast_upload_start = Instant::now();
+
+    let mut fast_gpu_layers: Vec<GpuFastLayerWeights> = Vec::with_capacity(N_FAST_LAYERS);
+    for layer_idx in 0..N_FAST_LAYERS {
+        let prefix = format!("fast_layers.{}.", layer_idx);
+
+        let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix));
+        let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));
+        let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));
+        let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));
+        let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));
+
+        let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix));
+        let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix));
+
+        fast_gpu_layers.push(GpuFastLayerWeights {
+            wqkv: gpu.upload_bytes(&wqkv_bytes),
+            wo: gpu.upload_bytes(&wo_bytes),
+            w1: gpu.upload_bytes(&w1_bytes),
+            w3: gpu.upload_bytes(&w3_bytes),
+            w2: gpu.upload_bytes(&w2_bytes),
+            attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+            ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+        });
+    }
+
+    // Load fast norm and output weights
+    let fast_norm_w = model.load_1d("fast_norm.weight");
+    let fast_norm_w_buf = gpu.upload_f32(fast_norm_w.as_slice().unwrap());
+    let (fast_output_bytes, _) = model.load_raw_bf16("fast_output.weight");
+    let fast_output_buf = gpu.upload_bytes(&fast_output_bytes);
+
+    // Load fast_embeddings (keep on CPU for table lookup)
+    let fast_embeddings = model.load_2d("fast_embeddings.weight"); // [4096, 1024]
+
+    println!(
+        "  Fast AR weights uploaded in {:.1}ms",
+        fast_upload_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Precompute fast RoPE frequencies
+    let fast_freqs_cis = precompute_freqs_cis(NUM_CODEBOOKS, FAST_HEAD_DIM, ROPE_BASE);
+
+    // Initialize KV caches
+    let mut kv_caches: Vec<FastKvCache> = (0..N_FAST_LAYERS).map(|_| FastKvCache::new()).collect();
+
+    let mut codebook_indices: Vec<i64> = Vec::with_capacity(NUM_CODEBOOKS);
+
+    let fast_start = Instant::now();
+
+    // Step 0: Feed slow hidden state through fast layers at pos=0
+    println!("\n  Step 0: Feed slow hidden into fast AR (populate KV cache)");
+    let mut h = slow_hidden.clone();
+
+    for layer_idx in 0..N_FAST_LAYERS {
+        // Extract freqs_cis at position 0: [1, FAST_HEAD_DIM/2, 2]
+        let freq_start = 0; // pos=0
+        let freq_slice: Vec<f32> = fast_freqs_cis
+            .slice(s![freq_start..freq_start + 1, .., ..])
+            .iter()
+            .cloned()
+            .collect();
+
+        h = run_fast_layer_step_gpu(
+            &gpu, &h, &fast_gpu_layers[layer_idx], &freq_slice, &mut kv_caches[layer_idx], 0,
+        );
+    }
+
+    // Compare step 0 post-layer state with oracle
+    let ref_post_0_path = t5_dir.join("t5_fast_post_layer_0.npy");
+    if ref_post_0_path.exists() {
+        let ref_post_0 = read_f32_npy(&ref_post_0_path);
+        all_pass &= compare_tensors("fast_post_layer_0", &h, &ref_post_0, 1e-1);
+    }
+
+    println!(
+        "    Post fast layers: sample=[{:.4}, {:.4}, {:.4}, {:.4}]",
+        h[0], h[1], h[2], h[3]
+    );
+
+    // Codebook 0: from slow AR argmax
+    let codebook_0 = std::cmp::max(0, slow_argmax - SEMANTIC_BEGIN_ID);
+    codebook_indices.push(codebook_0);
+    println!(
+        "    Codebook 0 = {} (slow_argmax={} - semantic_begin={})",
+        codebook_0, slow_argmax, SEMANTIC_BEGIN_ID
+    );
+
+    // Steps 1-9: autoregressive codebook generation
+    for codebook_idx in 1..NUM_CODEBOOKS {
+        let prev_token = codebook_indices.last().unwrap().clone() as usize;
+
+        // Embed previous codebook token using fast_embeddings[prev_token, :]
+        let emb: Vec<f32> = fast_embeddings.row(prev_token).to_vec();
+
+        let mut h = emb;
+
+        // Extract freqs_cis at this position
+        let freq_slice: Vec<f32> = fast_freqs_cis
+            .slice(s![codebook_idx..codebook_idx + 1, .., ..])
+            .iter()
+            .cloned()
+            .collect();
+
+        for layer_idx in 0..N_FAST_LAYERS {
+            h = run_fast_layer_step_gpu(
+                &gpu,
+                &h,
+                &fast_gpu_layers[layer_idx],
+                &freq_slice,
+                &mut kv_caches[layer_idx],
+                codebook_idx,
+            );
+        }
+
+        // Compare post-layer state with oracle
+        let ref_post_path = t5_dir.join(format!("t5_fast_post_layer_{}.npy", codebook_idx));
+        if ref_post_path.exists() {
+            let ref_post = read_f32_npy(&ref_post_path);
+            all_pass &= compare_tensors(
+                &format!("fast_post_layer_{}", codebook_idx),
+                &h,
+                &ref_post,
+                1e-1,
+            );
+        }
+
+        // Final norm + output projection -> logits
+        let h_buf = gpu.upload_f32(&h);
+        let h_normed_buf = gpu.alloc_buffer((FAST_DIM * 4) as u64);
+        gpu.gpu_rms_norm(
+            &h_buf,
+            &fast_norm_w_buf,
+            &h_normed_buf,
+            1,
+            FAST_DIM as u32,
+            NORM_EPS,
+        );
+        let h_normed = gpu.read_f32(&h_normed_buf, FAST_DIM);
+
+        let logits = gpu.matvec_f32(&fast_output_buf, &h_normed, CODEBOOK_SIZE, FAST_DIM);
+
+        // Compare logits with oracle
+        let ref_logits_path = t5_dir.join(format!("t5_fast_logits_{}.npy", codebook_idx));
+        if ref_logits_path.exists() {
+            let ref_logits = read_f32_npy(&ref_logits_path);
+            compare_tensors(
+                &format!("fast_logits_{}", codebook_idx),
+                &logits,
+                &ref_logits,
+                1.0,
+            );
+        }
+
+        // Greedy decode: argmax of first 1024 logits (matching inference.py short_logits)
+        let short_logits = &logits[..1024];
+        let token = short_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0 as i64;
+
+        codebook_indices.push(token);
+
+        println!(
+            "    Codebook {}: token={} (logit={:.4}) post_sample=[{:.4}, {:.4}, {:.4}, {:.4}]",
+            codebook_idx, token, short_logits[token as usize],
+            h[0], h[1], h[2], h[3]
+        );
+    }
+
+    let fast_ms = fast_start.elapsed().as_secs_f64() * 1000.0;
+    println!("\n  Fast AR completed in {:.1}ms", fast_ms);
+
+    // ========== COMPARE CODEBOOK INDICES ==========
+    println!("\n=== Codebook Index Comparison ===");
+    println!("  Rust:   {:?}", codebook_indices);
+    println!("  Oracle: {:?}", ref_codebook_indices);
+
+    let mut indices_match = true;
+    for i in 0..NUM_CODEBOOKS {
+        let match_i = codebook_indices[i] == ref_codebook_indices[i];
+        if !match_i {
+            println!(
+                "  MISMATCH at codebook {}: Rust={} Oracle={}",
+                i, codebook_indices[i], ref_codebook_indices[i]
+            );
+            indices_match = false;
+        }
+    }
+
+    if indices_match {
+        println!("  All {} codebook indices match: PASS", NUM_CODEBOOKS);
+    } else {
+        println!("  Codebook index mismatch: FAIL");
+    }
+    all_pass &= indices_match;
+
+    // ========== TIMING SUMMARY ==========
+    println!("\n=== Timing Summary ===");
+    println!("  Slow AR (28 layers): {:.1}ms", slow_ms);
+    println!("  Fast AR (10 steps x 4 layers): {:.1}ms", fast_ms);
+    println!("  Fast AR per step: {:.1}ms", fast_ms / NUM_CODEBOOKS as f64);
+
+    // ========== FINAL RESULT ==========
+    println!();
+    if all_pass {
+        println!("=== T5 Result: ALL PASS ===");
+    } else {
+        println!("=== T5 Result: SOME CHECKS FAILED ===");
+        std::process::exit(1);
+    }
+}
+
+// =====================================================================
+// T6: DAC Codec Decoder verification
+// =====================================================================
+
+// --- Tensor3D: a simple row-major 3D tensor [d0, d1, d2] ---
+
+#[derive(Clone)]
+struct Tensor3D {
+    data: Vec<f32>,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+}
+
+impl Tensor3D {
+    fn zeros(d0: usize, d1: usize, d2: usize) -> Self {
+        Tensor3D {
+            data: vec![0.0; d0 * d1 * d2],
+            d0,
+            d1,
+            d2,
+        }
+    }
+
+    #[inline]
+    fn idx(&self, i: usize, j: usize, k: usize) -> usize {
+        i * self.d1 * self.d2 + j * self.d2 + k
+    }
+
+    #[inline]
+    fn get(&self, i: usize, j: usize, k: usize) -> f32 {
+        self.data[self.idx(i, j, k)]
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, j: usize, k: usize, v: f32) {
+        let idx = self.idx(i, j, k);
+        self.data[idx] = v;
+    }
+
+    fn stats(&self) -> (f32, f32, f32) {
+        let min = self.data.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max = self.data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mean = self.data.iter().sum::<f32>() / self.data.len() as f32;
+        (min, max, mean)
+    }
+
+    fn from_flat(data: Vec<f32>, d0: usize, d1: usize, d2: usize) -> Self {
+        assert_eq!(data.len(), d0 * d1 * d2, "size mismatch");
+        Tensor3D { data, d0, d1, d2 }
+    }
+}
+
+/// Snake activation: x + sin^2(alpha * x) / alpha
+/// x: [batch, channels, length], alpha: [channels] (flattened from [1, C, 1])
+fn snake_activation(x: &Tensor3D, alpha: &[f32]) -> Tensor3D {
+    let mut out = x.clone();
+    for b in 0..x.d0 {
+        for c in 0..x.d1 {
+            let a = alpha[c];
+            let inv_a = 1.0 / (a + 1e-9);
+            for t in 0..x.d2 {
+                let v = x.get(b, c, t);
+                let sin_val = (a * v).sin();
+                out.set(b, c, t, v + inv_a * sin_val * sin_val);
+            }
+        }
+    }
+    out
+}
+
+/// Conv1d: standard convolution. No padding applied here.
+/// input: [batch, in_ch, length]
+/// weight: [out_ch, in_ch_per_group, kernel_size] stored flat
+/// bias: [out_ch] or empty
+/// groups: number of groups (1 for normal, in_ch for depthwise)
+fn conv1d(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    out_ch: usize,
+    in_ch_per_group: usize,
+    kernel_size: usize,
+    stride: usize,
+    dilation: usize,
+    groups: usize,
+) -> Tensor3D {
+    let batch = input.d0;
+    let in_ch = input.d1;
+    let in_len = input.d2;
+
+    let effective_ks = (kernel_size - 1) * dilation + 1;
+    assert!(
+        in_len >= effective_ks,
+        "conv1d: input length {} < effective kernel size {}",
+        in_len,
+        effective_ks
+    );
+    let out_len = (in_len - effective_ks) / stride + 1;
+
+    let mut output = Tensor3D::zeros(batch, out_ch, out_len);
+
+    let in_ch_per_group_check = in_ch / groups;
+    assert_eq!(
+        in_ch_per_group, in_ch_per_group_check,
+        "in_ch_per_group mismatch"
+    );
+    let out_ch_per_group = out_ch / groups;
+
+    for b in 0..batch {
+        for g in 0..groups {
+            for oc in 0..out_ch_per_group {
+                let global_oc = g * out_ch_per_group + oc;
+                let bias_val = if bias.is_empty() { 0.0 } else { bias[global_oc] };
+                for ot in 0..out_len {
+                    let mut sum = bias_val;
+                    for ic in 0..in_ch_per_group {
+                        let global_ic = g * in_ch_per_group + ic;
+                        for k in 0..kernel_size {
+                            let it = ot * stride + k * dilation;
+                            let w_idx =
+                                global_oc * in_ch_per_group * kernel_size + ic * kernel_size + k;
+                            sum += input.get(b, global_ic, it) * weight[w_idx];
+                        }
+                    }
+                    output.set(b, global_oc, ot, sum);
+                }
+            }
+        }
+    }
+    output
+}
+
+/// ConvTranspose1d: transposed convolution.
+/// input: [batch, in_ch, in_len]
+/// weight: [in_ch, out_ch_per_group, kernel_size] stored flat
+/// bias: [out_ch]
+/// stride, dilation, groups
+fn conv_transpose1d(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    dilation: usize,
+    groups: usize,
+) -> Tensor3D {
+    let batch = input.d0;
+    assert_eq!(input.d1, in_ch);
+    let in_len = input.d2;
+
+    // Output length for ConvTranspose1d (no padding):
+    // out_len = (in_len - 1) * stride + dilation * (kernel_size - 1) + 1
+    let out_len = (in_len - 1) * stride + dilation * (kernel_size - 1) + 1;
+
+    let out_ch_per_group = out_ch / groups;
+    let in_ch_per_group = in_ch / groups;
+
+    let mut output = Tensor3D::zeros(batch, out_ch, out_len);
+
+    // Initialize with bias
+    if !bias.is_empty() {
+        for b in 0..batch {
+            for oc in 0..out_ch {
+                for ot in 0..out_len {
+                    output.set(b, oc, ot, bias[oc]);
+                }
+            }
+        }
+    }
+
+    // Transposed convolution: scatter input into output
+    for b in 0..batch {
+        for g in 0..groups {
+            for ic in 0..in_ch_per_group {
+                let global_ic = g * in_ch_per_group + ic;
+                for it in 0..in_len {
+                    let x_val = input.get(b, global_ic, it);
+                    if x_val == 0.0 {
+                        continue;
+                    }
+                    for oc in 0..out_ch_per_group {
+                        let global_oc = g * out_ch_per_group + oc;
+                        for k in 0..kernel_size {
+                            let ot = it * stride + k * dilation;
+                            let w_idx =
+                                global_ic * out_ch_per_group * kernel_size + oc * kernel_size + k;
+                            let cur = output.get(b, global_oc, ot);
+                            output.set(b, global_oc, ot, cur + x_val * weight[w_idx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    output
+}
+
+/// Pad a Tensor3D along the last dimension with zeros on left and right.
+fn pad1d_zeros(x: &Tensor3D, pad_left: usize, pad_right: usize) -> Tensor3D {
+    let new_len = x.d2 + pad_left + pad_right;
+    let mut out = Tensor3D::zeros(x.d0, x.d1, new_len);
+    for b in 0..x.d0 {
+        for c in 0..x.d1 {
+            for t in 0..x.d2 {
+                out.set(b, c, pad_left + t, x.get(b, c, t));
+            }
+        }
+    }
+    out
+}
+
+/// Unpad (trim) a Tensor3D along the last dimension.
+fn unpad1d(x: &Tensor3D, pad_left: usize, pad_right: usize) -> Tensor3D {
+    let new_len = x.d2 - pad_left - pad_right;
+    let mut out = Tensor3D::zeros(x.d0, x.d1, new_len);
+    for b in 0..x.d0 {
+        for c in 0..x.d1 {
+            for t in 0..new_len {
+                out.set(b, c, t, x.get(b, c, pad_left + t));
+            }
+        }
+    }
+    out
+}
+
+/// CausalConv1d forward: pad on left, then conv1d.
+/// Matches CausalConvNet in modded_dac.py.
+fn causal_conv1d(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    out_ch: usize,
+    in_ch_per_group: usize,
+    kernel_size: usize,
+    stride: usize,
+    dilation: usize,
+    groups: usize,
+) -> Tensor3D {
+    let effective_ks = (kernel_size - 1) * dilation + 1;
+    let padding = effective_ks - stride;
+
+    // get_extra_padding_for_conv1d
+    let length = input.d2;
+    let padding_total = padding;
+    let n_frames_f = (length as f64 - kernel_size as f64 + padding_total as f64)
+        / stride as f64
+        + 1.0;
+    let ideal_length =
+        ((n_frames_f.ceil() as usize) - 1) * stride + (kernel_size - padding_total);
+    let extra_padding = if ideal_length > length {
+        ideal_length - length
+    } else {
+        0
+    };
+
+    let padded = pad1d_zeros(input, padding, extra_padding);
+
+    conv1d(
+        &padded,
+        weight,
+        bias,
+        out_ch,
+        in_ch_per_group,
+        kernel_size,
+        stride,
+        dilation,
+        groups,
+    )
+}
+
+/// CausalConvTranspose1d forward: transpose conv then unpad.
+/// Matches CausalTransConvNet in modded_dac.py:
+///   pad = kernel_size - stride
+///   padding_right = math.ceil(pad)  # = pad (always integer)
+///   padding_left = pad - padding_right  # = 0
+fn causal_conv_transpose1d(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+) -> Tensor3D {
+    let x = conv_transpose1d(input, weight, bias, in_ch, out_ch, kernel_size, stride, 1, 1);
+    let pad = kernel_size - stride;
+    // Python: padding_right = math.ceil(pad) = pad, padding_left = 0
+    let padding_right = pad;
+    let padding_left = 0;
+    unpad1d(&x, padding_left, padding_right)
+}
+
+/// Tanh activation applied element-wise.
+fn tanh_activation(x: &Tensor3D) -> Tensor3D {
+    let mut out = x.clone();
+    for v in out.data.iter_mut() {
+        *v = v.tanh();
+    }
+    out
+}
+
+/// Add two Tensor3D element-wise (same shape).
+fn tensor_add(a: &Tensor3D, b: &Tensor3D) -> Tensor3D {
+    assert_eq!(a.data.len(), b.data.len(), "tensor_add: shape mismatch");
+    let mut out = a.clone();
+    for i in 0..out.data.len() {
+        out.data[i] += b.data[i];
+    }
+    out
+}
+
+// --- DAC Decoder building blocks ---
+
+/// ResidualUnit: Snake -> Conv(k=7, dilation) -> Snake -> Conv(k=1)
+/// then add residual. Uses causal convolutions.
+fn residual_unit(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    dim: usize,
+    dilation: usize,
+) -> Tensor3D {
+    // block.0 = Snake1d(dim)
+    let alpha0 = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let x = snake_activation(input, &alpha0);
+
+    // block.1 = CausalWNConv1d(dim, dim, kernel_size=7, dilation=dilation)
+    let (w1, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b1 = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let x = causal_conv1d(&x, &w1, &b1, dim, dim, 7, 1, dilation, 1);
+
+    // block.2 = Snake1d(dim)
+    let alpha2 = codec.load_1d(&format!("{}.block.2.alpha", prefix));
+    let x = snake_activation(&x, &alpha2);
+
+    // block.3 = CausalWNConv1d(dim, dim, kernel_size=1)
+    let (w3, _, _, _) = codec.load_3d(&format!("{}.block.3.conv.weight", prefix));
+    let b3 = codec.load_1d(&format!("{}.block.3.conv.bias", prefix));
+    let y = causal_conv1d(&x, &w3, &b3, dim, dim, 1, 1, 1, 1);
+
+    // Residual: trim input if needed
+    let pad = input.d2 as isize - y.d2 as isize;
+    let residual = if pad > 0 {
+        // Causal: trim from the end
+        unpad1d(input, 0, pad as usize)
+    } else {
+        input.clone()
+    };
+
+    tensor_add(&residual, &y)
+}
+
+/// DecoderBlock: Snake -> ConvTranspose1d -> ResidualUnit x3
+fn decoder_block(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    input_dim: usize,
+    output_dim: usize,
+    stride: usize,
+) -> Tensor3D {
+    // block.0 = Snake1d(input_dim)
+    let alpha = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let x = snake_activation(input, &alpha);
+
+    // block.1 = CausalWNConvTranspose1d(input_dim, output_dim, kernel_size=2*stride, stride=stride)
+    let kernel_size = 2 * stride;
+    let (w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let x = causal_conv_transpose1d(&x, &w, &b, input_dim, output_dim, kernel_size, stride);
+
+    // block.2 = ResidualUnit(output_dim, dilation=1)
+    let x = residual_unit(&x, codec, &format!("{}.block.2", prefix), output_dim, 1);
+
+    // block.3 = ResidualUnit(output_dim, dilation=3)
+    let x = residual_unit(&x, codec, &format!("{}.block.3", prefix), output_dim, 3);
+
+    // block.4 = ResidualUnit(output_dim, dilation=9)
+    residual_unit(&x, codec, &format!("{}.block.4", prefix), output_dim, 9)
+}
+
+/// Layer norm (channels last): x is [batch, length, channels]
+/// normalized across channels dimension (last dim)
+fn layer_norm_1d(x: &[f32], channels: usize, weight: &[f32], bias: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len() / channels;
+    let mut out = vec![0.0f32; x.len()];
+    for i in 0..n {
+        let start = i * channels;
+        let slice = &x[start..start + channels];
+        let mean: f32 = slice.iter().sum::<f32>() / channels as f32;
+        let var: f32 = slice.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / channels as f32;
+        let inv_std = 1.0 / (var + eps).sqrt();
+        for c in 0..channels {
+            out[start + c] = (slice[c] - mean) * inv_std * weight[c] + bias[c];
+        }
+    }
+    out
+}
+
+/// GELU activation (exact)
+fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + ((2.0f32 / std::f32::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
+}
+
+/// ConvNeXt block for the quantizer upsample path.
+/// x: [batch, channels, length]
+/// dwconv -> permute -> layernorm -> pwconv1 -> GELU -> pwconv2 -> gamma -> permute -> residual
+fn convnext_block(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    dim: usize,
+) -> Tensor3D {
+    // dwconv: CausalConvNet(dim, dim, kernel_size=7, groups=dim)
+    let (dw_w, _, _, _) = codec.load_3d(&format!("{}.dwconv.conv.weight", prefix));
+    let dw_b = codec.load_1d(&format!("{}.dwconv.conv.bias", prefix));
+    // depthwise: groups=dim, in_ch_per_group=1
+    let x = causal_conv1d(input, &dw_w, &dw_b, dim, 1, 7, 1, 1, dim);
+
+    // Permute to (N, L, C) and apply LayerNorm
+    // x is [batch, dim, length]
+    let batch = x.d0;
+    let length = x.d2;
+    let norm_w = codec.load_1d(&format!("{}.norm.weight", prefix));
+    let norm_b = codec.load_1d(&format!("{}.norm.bias", prefix));
+
+    // Transpose to [batch * length, dim] for layer norm
+    let mut transposed = vec![0.0f32; batch * length * dim];
+    for b in 0..batch {
+        for t in 0..length {
+            for c in 0..dim {
+                transposed[(b * length + t) * dim + c] = x.get(b, c, t);
+            }
+        }
+    }
+    let normed = layer_norm_1d(&transposed, dim, &norm_w, &norm_b, 1e-6);
+
+    // pwconv1: Linear(dim, 4*dim) with bias
+    let mlp_dim = 4 * dim;
+    let (pw1_w, _, _) = codec.load_2d(&format!("{}.pwconv1.weight", prefix));
+    let pw1_b = codec.load_1d(&format!("{}.pwconv1.bias", prefix));
+    // Linear: out = input @ weight.T + bias
+    // normed is [batch*length, dim], pw1_w is [mlp_dim, dim]
+    let bl = batch * length;
+    let mut after_pw1 = vec![0.0f32; bl * mlp_dim];
+    for i in 0..bl {
+        for o in 0..mlp_dim {
+            let mut sum = pw1_b[o];
+            for d in 0..dim {
+                sum += normed[i * dim + d] * pw1_w[o * dim + d];
+            }
+            after_pw1[i * mlp_dim + o] = gelu(sum);
+        }
+    }
+
+    // pwconv2: Linear(4*dim, dim) with bias
+    let (pw2_w, _, _) = codec.load_2d(&format!("{}.pwconv2.weight", prefix));
+    let pw2_b = codec.load_1d(&format!("{}.pwconv2.bias", prefix));
+    let mut after_pw2 = vec![0.0f32; bl * dim];
+    for i in 0..bl {
+        for o in 0..dim {
+            let mut sum = pw2_b[o];
+            for d in 0..mlp_dim {
+                sum += after_pw1[i * mlp_dim + d] * pw2_w[o * mlp_dim + d];
+            }
+            after_pw2[i * dim + o] = sum;
+        }
+    }
+
+    // Apply gamma (layer scale)
+    let gamma = codec.load_1d(&format!("{}.gamma", prefix));
+    for i in 0..bl {
+        for c in 0..dim {
+            after_pw2[i * dim + c] *= gamma[c];
+        }
+    }
+
+    // Permute back to [batch, dim, length] and add residual
+    let mut out = input.clone();
+    for b in 0..batch {
+        for t in 0..length {
+            for c in 0..dim {
+                let val = after_pw2[(b * length + t) * dim + c];
+                let cur = out.get(b, c, t);
+                out.set(b, c, t, cur + val);
+            }
+        }
+    }
+    out
+}
+
+/// Quantizer upsample: CausalTransConvNet -> ConvNeXtBlock (x2 stages)
+fn quantizer_upsample(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    dim: usize,
+) -> Tensor3D {
+    // upsample.0: CausalTransConvNet(dim, dim, kernel_size=2, stride=2) + ConvNeXtBlock(dim)
+    // upsample.1: CausalTransConvNet(dim, dim, kernel_size=2, stride=2) + ConvNeXtBlock(dim)
+    // Note: these are NOT weight-normed (they come from rvq.py CausalTransConvNet, not CausalWNConvTranspose1d)
+    // Actually checking the rvq.py code: downsample_factor=[2,2], upsample uses CausalTransConvNet (no weight_norm)
+    let mut x = input.clone();
+    for stage in 0..2 {
+        let prefix = format!("quantizer.upsample.{}", stage);
+
+        // CausalTransConvNet: conv.weight shape is [in_ch, out_ch, kernel_size]
+        let (w, _, _, _) = codec.load_3d(&format!("{}.0.conv.weight", prefix));
+        let b = codec.load_1d(&format!("{}.0.conv.bias", prefix));
+        x = causal_conv_transpose1d(&x, &w, &b, dim, dim, 2, 2);
+
+        // ConvNeXtBlock
+        x = convnext_block(&x, codec, &format!("{}.1", prefix), dim);
+    }
+    x
+}
+
+/// Post-module: WindowLimitedTransformer
+/// This is a transformer with causal windowed attention.
+/// For the quantizer post_module, it has 8 layers, dim=1024, n_head=16, head_dim=64
+fn quantizer_post_module_transformer(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    dim: usize,
+    n_head: usize,
+    n_layers: usize,
+) -> Tensor3D {
+    let batch = input.d0;
+    assert_eq!(batch, 1, "batch must be 1");
+    let length = input.d2;
+    let head_dim = dim / n_head;
+
+    // Transpose input from [1, dim, length] to [length, dim]
+    let mut x = Array2::<f32>::zeros((length, dim));
+    for t in 0..length {
+        for d in 0..dim {
+            x[[t, d]] = input.get(0, d, t);
+        }
+    }
+
+    // input_proj: Identity (since input_dim == dim == 1024)
+    // (confirmed from config: input_dim=1024, dim=1024)
+
+    // Precompute RoPE freqs
+    let freqs = precompute_freqs_cis(length.max(1), head_dim, 10000.0);
+    // Get freqs for positions 0..length
+    let mut pos_freqs = Array3::<f32>::zeros((length, head_dim / 2, 2));
+    for t in 0..length {
+        for d in 0..head_dim / 2 {
+            pos_freqs[[t, d, 0]] = freqs[[t, d, 0]];
+            pos_freqs[[t, d, 1]] = freqs[[t, d, 1]];
+        }
+    }
+
+    // Transformer layers
+    for layer_idx in 0..n_layers {
+        let lp = format!("{}.layers.{}", prefix, layer_idx);
+
+        // Attention norm
+        let attn_norm_w_data = codec.load_1d(&format!("{}.attention_norm.weight", lp));
+        let attn_norm_w = Array1::from(attn_norm_w_data);
+        let normed = rms_norm(
+            &x,
+            &attn_norm_w,
+            1e-5,
+        );
+
+        // QKV projection
+        let wqkv_data = codec.load_flat(&format!("{}.attention.wqkv.weight", lp));
+        let wqkv = Array2::from_shape_vec(
+            (wqkv_data.1[0], wqkv_data.1[1]),
+            wqkv_data.0,
+        )
+        .unwrap();
+        let qkv = linear(&normed, &wqkv);
+        // Split: all heads same size (n_head == n_local_heads)
+        let kv_size = n_head * head_dim;
+        // q, k, v each [length, kv_size]
+        let q_flat = qkv.slice(s![.., 0..kv_size]).to_owned();
+        let k_flat = qkv.slice(s![.., kv_size..2 * kv_size]).to_owned();
+        let v_flat = qkv.slice(s![.., 2 * kv_size..3 * kv_size]).to_owned();
+
+        // Reshape to [length, n_head, head_dim]
+        let q_3d = Array3::from_shape_vec(
+            (length, n_head, head_dim),
+            q_flat.into_raw_vec(),
+        )
+        .unwrap();
+        let k_3d = Array3::from_shape_vec(
+            (length, n_head, head_dim),
+            k_flat.into_raw_vec(),
+        )
+        .unwrap();
+        let v_3d = Array3::from_shape_vec(
+            (length, n_head, head_dim),
+            v_flat.into_raw_vec(),
+        )
+        .unwrap();
+
+        // Apply RoPE
+        let q_rot = apply_rotary_emb(&q_3d, &pos_freqs);
+        let k_rot = apply_rotary_emb(&k_3d, &pos_freqs);
+
+        // GQA causal attention (n_kv_head == n_head here)
+        let attn_out = gqa_causal_attention(&q_rot, &k_rot, &v_3d, n_head, n_head, head_dim);
+
+        // Output projection
+        let wo_data = codec.load_flat(&format!("{}.attention.wo.weight", lp));
+        let wo = Array2::from_shape_vec(
+            (wo_data.1[0], wo_data.1[1]),
+            wo_data.0,
+        )
+        .unwrap();
+        let attn_projected = linear(&attn_out, &wo);
+
+        // Attention layer scale
+        let attn_ls = codec.load_1d(&format!("{}.attention_layer_scale.gamma", lp));
+        let mut scaled_attn = attn_projected.clone();
+        for t in 0..length {
+            for d in 0..dim {
+                scaled_attn[[t, d]] *= attn_ls[d];
+            }
+        }
+
+        // Residual
+        x = &x + &scaled_attn;
+
+        // FFN
+        let ffn_norm_w_data = codec.load_1d(&format!("{}.ffn_norm.weight", lp));
+        let ffn_norm_w = Array1::from(ffn_norm_w_data);
+        let ffn_normed = rms_norm(&x, &ffn_norm_w, 1e-5);
+
+        let w1_data = codec.load_flat(&format!("{}.feed_forward.w1.weight", lp));
+        let w1 = Array2::from_shape_vec((w1_data.1[0], w1_data.1[1]), w1_data.0).unwrap();
+        let w3_data = codec.load_flat(&format!("{}.feed_forward.w3.weight", lp));
+        let w3 = Array2::from_shape_vec((w3_data.1[0], w3_data.1[1]), w3_data.0).unwrap();
+        let w2_data = codec.load_flat(&format!("{}.feed_forward.w2.weight", lp));
+        let w2 = Array2::from_shape_vec((w2_data.1[0], w2_data.1[1]), w2_data.0).unwrap();
+
+        let h1 = silu(&linear(&ffn_normed, &w1));
+        let h3 = linear(&ffn_normed, &w3);
+        // Element-wise multiply
+        let mut h = Array2::<f32>::zeros((length, w1_data.1[0]));
+        for t in 0..length {
+            for d in 0..w1_data.1[0] {
+                h[[t, d]] = h1[[t, d]] * h3[[t, d]];
+            }
+        }
+        let ffn_out = linear(&h, &w2);
+
+        // FFN layer scale
+        let ffn_ls = codec.load_1d(&format!("{}.ffn_layer_scale.gamma", lp));
+        let mut scaled_ffn = ffn_out.clone();
+        for t in 0..length {
+            for d in 0..dim {
+                scaled_ffn[[t, d]] *= ffn_ls[d];
+            }
+        }
+
+        x = &x + &scaled_ffn;
+    }
+
+    // Final RMSNorm
+    let final_norm_w_data = codec.load_1d(&format!("{}.norm.weight", prefix));
+    let final_norm_w = Array1::from(final_norm_w_data);
+    x = rms_norm(&x, &final_norm_w, 1e-5);
+
+    // output_proj: Identity (input_dim == dim)
+
+    // Transpose back to [1, dim, length]
+    let mut out = Tensor3D::zeros(1, dim, length);
+    for t in 0..length {
+        for d in 0..dim {
+            out.set(0, d, t, x[[t, d]]);
+        }
+    }
+    out
+}
+
+/// Codebook embedding lookup for a single quantizer.
+/// indices: [T] (time steps), codebook: [codebook_size, codebook_dim] flat
+/// Returns: [1, codebook_dim, T]
+fn codebook_lookup(indices: &[i64], codebook: &[f32], codebook_size: usize, codebook_dim: usize) -> Tensor3D {
+    let t_len = indices.len();
+    let mut out = Tensor3D::zeros(1, codebook_dim, t_len);
+    for t in 0..t_len {
+        let idx = indices[t] as usize;
+        assert!(idx < codebook_size, "codebook index {} >= size {}", idx, codebook_size);
+        for d in 0..codebook_dim {
+            out.set(0, d, t, codebook[idx * codebook_dim + d]);
+        }
+    }
+    out
+}
+
+/// Apply out_proj (Conv1d k=1) to codebook embeddings.
+/// input: [1, codebook_dim, T]
+/// weight: [out_dim, codebook_dim, 1], bias: [out_dim]
+/// Returns: [1, out_dim, T]
+fn out_proj_conv1d(input: &Tensor3D, weight: &[f32], bias: &[f32], out_dim: usize, in_dim: usize) -> Tensor3D {
+    // Conv1d with kernel_size=1 is just a matrix multiply per timestep
+    let t_len = input.d2;
+    let mut out = Tensor3D::zeros(1, out_dim, t_len);
+    for t in 0..t_len {
+        for o in 0..out_dim {
+            let mut sum = if bias.is_empty() { 0.0 } else { bias[o] };
+            for i in 0..in_dim {
+                sum += input.get(0, i, t) * weight[o * in_dim + i]; // weight is [out, in, 1], k=1
+            }
+            out.set(0, o, t, sum);
+        }
+    }
+    out
+}
+
+/// Write WAV file (PCM 16-bit, mono, 44100 Hz)
+fn write_wav(path: &PathBuf, samples: &[f32], sample_rate: u32) {
+    use std::io::Write;
+    let num_samples = samples.len();
+    let data_size = num_samples * 2;
+    let file_size = 36 + data_size;
+
+    let mut f = fs::File::create(path).expect("cannot create wav file");
+    f.write_all(b"RIFF").unwrap();
+    f.write_all(&(file_size as u32).to_le_bytes()).unwrap();
+    f.write_all(b"WAVE").unwrap();
+    f.write_all(b"fmt ").unwrap();
+    f.write_all(&16u32.to_le_bytes()).unwrap();
+    f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+    f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+    f.write_all(&sample_rate.to_le_bytes()).unwrap();
+    f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap(); // byte rate
+    f.write_all(&2u16.to_le_bytes()).unwrap(); // block align
+    f.write_all(&16u16.to_le_bytes()).unwrap(); // bits per sample
+    f.write_all(b"data").unwrap();
+    f.write_all(&(data_size as u32).to_le_bytes()).unwrap();
+
+    for &s in samples {
+        let clamped = s.max(-1.0).min(1.0);
+        let i16_val = (clamped * 32767.0) as i16;
+        f.write_all(&i16_val.to_le_bytes()).unwrap();
+    }
+}
+
+fn run_t6(export_dir: &PathBuf) {
+    println!("=== T6: DAC Codec Decoder Verification ===\n");
+
+    let start_total = Instant::now();
+
+    // Load codec weights
+    let codec = CodecBin::open(export_dir);
+
+    // Load reference data
+    let t6_dir = export_dir.join("t6");
+
+    // Load input codes [1, 10, T]
+    let codes_path = t6_dir.join("t6_codes.npy");
+    let codes_raw = read_i64_npy(&codes_path);
+    // Determine shape: should be [1, 10, T]
+    // Read the npy to get shape info
+    let codes_file = fs::File::open(&codes_path).unwrap();
+    let codes_nd: ndarray::ArrayD<i64> =
+        ndarray::ArrayD::<i64>::read_npy(BufReader::new(codes_file)).unwrap();
+    let codes_shape: Vec<usize> = codes_nd.shape().to_vec();
+    println!("Input codes shape: {:?}", codes_shape);
+    assert_eq!(codes_shape.len(), 3);
+    assert_eq!(codes_shape[0], 1);
+    let n_codebooks = codes_shape[1];
+    let t_len = codes_shape[2];
+    println!("  n_codebooks={}, t_len={}", n_codebooks, t_len);
+
+    // Load reference tensors
+    let ref_pre_post = read_f32_npy(&t6_dir.join("t6_pre_post_module.npy"));
+    let ref_post_post = read_f32_npy(&t6_dir.join("t6_post_post_module.npy"));
+    let ref_post_upsample = read_f32_npy(&t6_dir.join("t6_post_quantizer_decode.npy"));
+    let ref_post_initial_conv = read_f32_npy(&t6_dir.join("t6_post_decoder_initial_conv.npy"));
+    let ref_post_block_0 = read_f32_npy(&t6_dir.join("t6_post_decoder_block_0.npy"));
+    let ref_post_block_1 = read_f32_npy(&t6_dir.join("t6_post_decoder_block_1.npy"));
+    let ref_post_block_2 = read_f32_npy(&t6_dir.join("t6_post_decoder_block_2.npy"));
+    let ref_post_block_3 = read_f32_npy(&t6_dir.join("t6_post_decoder_block_3.npy"));
+    let ref_audio = read_f32_npy(&t6_dir.join("t6_audio.npy"));
+
+    println!("\nReference audio: {} samples", ref_audio.len());
+    println!();
+
+    // ===================================================================
+    // Step 1: Codebook lookup + sum
+    // ===================================================================
+    println!("--- Step 1: Codebook lookup ---");
+    let step1_start = Instant::now();
+
+    // Semantic quantizer: 1 codebook, size=4096, dim=8
+    let sem_cb = codec.load_flat("quantizer.semantic_quantizer.quantizers.0.codebook.weight");
+    let sem_cb_data = sem_cb.0;
+    let sem_codebook_size = 4096usize;
+    let codebook_dim = 8usize;
+    let out_dim = 1024usize;
+
+    // Get semantic indices for codebook 0
+    let sem_indices: Vec<i64> = (0..t_len)
+        .map(|t| {
+            let idx = codes_raw[0 * n_codebooks * t_len + 0 * t_len + t];
+            idx.min((sem_codebook_size - 1) as i64)
+        })
+        .collect();
+
+    let sem_embed = codebook_lookup(&sem_indices, &sem_cb_data, sem_codebook_size, codebook_dim);
+
+    // Semantic out_proj
+    let (sem_out_w, _, _, _) = codec.load_3d("quantizer.semantic_quantizer.quantizers.0.out_proj.weight");
+    let sem_out_b = codec.load_1d("quantizer.semantic_quantizer.quantizers.0.out_proj.bias");
+    let z_q_semantic = out_proj_conv1d(&sem_embed, &sem_out_w, &sem_out_b, out_dim, codebook_dim);
+
+    // Residual quantizer: 9 codebooks, size=1024, dim=8
+    let res_codebook_size = 1024usize;
+    let mut z_q_residual = Tensor3D::zeros(1, out_dim, t_len);
+
+    for cb in 0..9 {
+        let cb_name = format!("quantizer.quantizer.quantizers.{}.codebook.weight", cb);
+        let cb_data = codec.load_flat(&cb_name).0;
+
+        let indices: Vec<i64> = (0..t_len)
+            .map(|t| {
+                let idx = codes_raw[0 * n_codebooks * t_len + (cb + 1) * t_len + t];
+                idx.min((res_codebook_size - 1) as i64)
+            })
+            .collect();
+
+        let embed = codebook_lookup(&indices, &cb_data, res_codebook_size, codebook_dim);
+
+        let out_w_name = format!("quantizer.quantizer.quantizers.{}.out_proj.weight", cb);
+        let out_b_name = format!("quantizer.quantizer.quantizers.{}.out_proj.bias", cb);
+        let (out_w, _, _, _) = codec.load_3d(&out_w_name);
+        let out_b = codec.load_1d(&out_b_name);
+        let z_q_i = out_proj_conv1d(&embed, &out_w, &out_b, out_dim, codebook_dim);
+
+        // Accumulate
+        for i in 0..z_q_residual.data.len() {
+            z_q_residual.data[i] += z_q_i.data[i];
+        }
+    }
+
+    // z_q = z_q_semantic + z_q_residual
+    let z_q = tensor_add(&z_q_semantic, &z_q_residual);
+
+    println!("  z_q shape: [1, {}, {}]", z_q.d1, z_q.d2);
+    let (zmin, zmax, zmean) = z_q.stats();
+    println!("  z_q stats: min={:.6}, max={:.6}, mean={:.6}", zmin, zmax, zmean);
+
+    let pass1 = compare_tensors("pre_post_module", &z_q.data, &ref_pre_post, 1e-4);
+    println!("  Step 1 time: {:.1}ms", step1_start.elapsed().as_millis());
+    println!();
+
+    // ===================================================================
+    // Step 2: Post-module transformer
+    // ===================================================================
+    println!("--- Step 2: Post-module transformer ---");
+    let step2_start = Instant::now();
+
+    let z_q = quantizer_post_module_transformer(
+        &z_q,
+        &codec,
+        "quantizer.post_module",
+        1024,
+        16,
+        8,
+    );
+
+    let (zmin, zmax, zmean) = z_q.stats();
+    println!("  After post_module: [1, {}, {}]", z_q.d1, z_q.d2);
+    println!("  stats: min={:.6}, max={:.6}, mean={:.6}", zmin, zmax, zmean);
+
+    let pass2 = compare_tensors("post_post_module", &z_q.data, &ref_post_post, 5e-4);
+    println!("  Step 2 time: {:.1}ms", step2_start.elapsed().as_millis());
+    println!();
+
+    // ===================================================================
+    // Step 3: Quantizer upsample
+    // ===================================================================
+    println!("--- Step 3: Quantizer upsample ---");
+    let step3_start = Instant::now();
+
+    let z_q = quantizer_upsample(&z_q, &codec, 1024);
+
+    let (zmin, zmax, zmean) = z_q.stats();
+    println!("  After upsample: [1, {}, {}]", z_q.d1, z_q.d2);
+    println!("  stats: min={:.6}, max={:.6}, mean={:.6}", zmin, zmax, zmean);
+
+    let pass3 = compare_tensors("post_quantizer_decode", &z_q.data, &ref_post_upsample, 1e-2);
+    println!("  Step 3 time: {:.1}ms", step3_start.elapsed().as_millis());
+    println!();
+
+    // ===================================================================
+    // Step 4: Decoder
+    // ===================================================================
+    println!("--- Step 4: Decoder ---");
+
+    // 4a: Initial conv
+    println!("  4a: Initial conv (1024 -> 1536, k=7)");
+    let step4a_start = Instant::now();
+    let (w0, _, _, _) = codec.load_3d("decoder.model.0.conv.weight");
+    let b0 = codec.load_1d("decoder.model.0.conv.bias");
+    let mut x = causal_conv1d(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1);
+    println!("    shape: [1, {}, {}]", x.d1, x.d2);
+    let (xmin, xmax, xmean) = x.stats();
+    println!("    stats: min={:.6}, max={:.6}, mean={:.6}", xmin, xmax, xmean);
+    let pass4a = compare_tensors("post_initial_conv", &x.data, &ref_post_initial_conv, 5e-3);
+    println!("    time: {:.1}ms", step4a_start.elapsed().as_millis());
+
+    // Decoder blocks: rates=[8, 8, 4, 2], channels halve each time
+    // decoder_dim = 1536
+    // Block 0: 1536 -> 768, stride=8
+    // Block 1: 768 -> 384, stride=8
+    // Block 2: 384 -> 192, stride=4
+    // Block 3: 192 -> 96, stride=2
+
+    let mut all_pass = pass1 && pass2 && pass3 && pass4a;
+
+    // Decoder blocks: rates=[8, 8, 4, 2], channels halve each time
+    // Block 0: 1536 -> 768, stride=8
+    // Block 1: 768 -> 384, stride=8
+    // Block 2: 384 -> 192, stride=4
+    // Block 3: 192 -> 96, stride=2
+    let block_configs: [(usize, usize, usize); 4] = [
+        (1536, 768, 8),
+        (768, 384, 8),
+        (384, 192, 4),
+        (192, 96, 2),
+    ];
+    let ref_blocks = [&ref_post_block_0, &ref_post_block_1, &ref_post_block_2, &ref_post_block_3];
+
+    for (i, (in_dim, out_dim, stride)) in block_configs.iter().enumerate() {
+        println!("  4{}: DecoderBlock {} ({} -> {}, stride={})",
+            (b'b' + i as u8) as char, i, in_dim, out_dim, stride);
+        let block_start = Instant::now();
+        x = decoder_block(&x, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim, *stride);
+        let (xmin, xmax, xmean) = x.stats();
+        println!("    shape: [1, {}, {}]", x.d1, x.d2);
+        println!("    stats: min={:.6}, max={:.6}, mean={:.6}", xmin, xmax, xmean);
+        let tol = 1e-1;
+        let pass = compare_tensors(
+            &format!("post_block_{}", i),
+            &x.data,
+            ref_blocks[i],
+            tol,
+        );
+        all_pass = all_pass && pass;
+        println!("    time: {:.1}ms", block_start.elapsed().as_millis());
+    }
+
+    // Final Snake + Conv + Tanh
+    println!("  4f: Final Snake + Conv + Tanh");
+    let step4f_start = Instant::now();
+
+    // Snake1d(96) = decoder.model.5
+    let alpha_final = codec.load_1d("decoder.model.5.alpha");
+    x = snake_activation(&x, &alpha_final);
+
+    // Conv1d(96, 1, k=7) = decoder.model.6
+    let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
+    let bf = codec.load_1d("decoder.model.6.conv.bias");
+    x = causal_conv1d(&x, &wf, &bf, 1, 96, 7, 1, 1, 1);
+
+    // Tanh
+    x = tanh_activation(&x);
+
+    let (xmin, xmax, xmean) = x.stats();
+    println!("    shape: [1, {}, {}]", x.d1, x.d2);
+    println!("    stats: min={:.6}, max={:.6}, mean={:.6}", xmin, xmax, xmean);
+    println!("    time: {:.1}ms", step4f_start.elapsed().as_millis());
+
+    // Compare final audio
+    let audio: Vec<f32> = x.data.clone();
+    println!("\n--- Final comparison ---");
+    println!("  Output audio: {} samples ({:.1} ms @ 44100 Hz)",
+        audio.len(), audio.len() as f64 / 44100.0 * 1000.0);
+    println!("  Reference audio: {} samples", ref_audio.len());
+
+    // Handle possible length mismatch (should be same)
+    let compare_len = audio.len().min(ref_audio.len());
+    let pass_audio = compare_tensors(
+        "final_audio",
+        &audio[..compare_len],
+        &ref_audio[..compare_len],
+        1e-2, // tight tolerance - accumulated error stays small
+    );
+    all_pass = all_pass && pass_audio;
+
+    // Save WAV
+    let wav_path = t6_dir.join("t6_audio_rust.wav");
+    write_wav(&wav_path, &audio, 44100);
+    println!("\n  Saved Rust audio to {}", wav_path.display());
+
+    let total_time = start_total.elapsed();
+    println!("\n============================================================");
+    println!("=== T6 RESULT: {} (total time: {:.1}s) ===",
+        if all_pass { "PASS" } else { "FAIL" },
+        total_time.as_secs_f64());
+
+    if !all_pass {
+        std::process::exit(1);
+    }
+}
+
+// =====================================================================
+// BPE Tokenizer (tiktoken-compatible)
+// =====================================================================
+
+struct FishTokenizerRust {
+    /// Maps byte sequence -> rank (for BPE merging)
+    mergeable_ranks: HashMap<Vec<u8>, usize>,
+    /// Maps rank -> byte sequence (inverse of mergeable_ranks, for future decode support)
+    #[allow(dead_code)]
+    rank_to_bytes: HashMap<usize, Vec<u8>>,
+    /// Special token string -> token ID
+    special_tokens: HashMap<String, usize>,
+    /// The regex pattern for splitting text into words
+    pattern: regex::Regex,
+    /// Key token IDs
+    semantic_begin_id: usize,
+    im_end_id: usize,
+    interleave_id: usize,
+}
+
+impl FishTokenizerRust {
+    fn load(checkpoint_dir: &PathBuf) -> Self {
+        // Load BPE merges from .tiktoken file
+        let tiktoken_path = checkpoint_dir.join("tokenizer.tiktoken");
+        let tiktoken_text = fs::read_to_string(&tiktoken_path)
+            .unwrap_or_else(|e| panic!("Cannot read {}: {}", tiktoken_path.display(), e));
+
+        let mut mergeable_ranks: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut rank_to_bytes: HashMap<usize, Vec<u8>> = HashMap::new();
+
+        for line in tiktoken_text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() != 2 {
+                continue;
+            }
+            let token_b64 = parts[0];
+            let rank: usize = parts[1].parse().expect("bad rank");
+            let token_bytes = if token_b64 == "=" {
+                // Special case for empty token
+                vec![]
+            } else {
+                base64::engine::general_purpose::STANDARD
+                    .decode(token_b64)
+                    .expect("bad base64")
+            };
+            rank_to_bytes.insert(rank, token_bytes.clone());
+            mergeable_ranks.insert(token_bytes, rank);
+        }
+
+        println!("  Loaded {} BPE merges", mergeable_ranks.len());
+
+        // Load special tokens
+        let special_path = checkpoint_dir.join("special_tokens.json");
+        let special_text = fs::read_to_string(&special_path)
+            .unwrap_or_else(|e| panic!("Cannot read {}: {}", special_path.display(), e));
+        let special_tokens: HashMap<String, usize> =
+            serde_json::from_str(&special_text).expect("bad special_tokens.json");
+
+        println!("  Loaded {} special tokens", special_tokens.len());
+
+        let semantic_begin_id = *special_tokens
+            .get("<|semantic:0|>")
+            .expect("missing <|semantic:0|>");
+        let im_end_id = *special_tokens
+            .get("<|im_end|>")
+            .expect("missing <|im_end|>");
+        let interleave_id = *special_tokens
+            .get("<|interleave|>")
+            .expect("missing <|interleave|>");
+
+        println!("  semantic_begin_id={}, im_end_id={}, interleave_id={}",
+            semantic_begin_id, im_end_id, interleave_id);
+
+        // Compile the regex pattern (simplified version of FISH_TIKTOKEN_PATTERN)
+        // The full pattern uses Unicode properties (\p{P}, \p{L}, \p{N}) which
+        // the `regex` crate supports.
+        let pattern_str = [
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
+            r"\p{P}",
+            r"[^\r\n\p{L}\p{N}]?\p{L}+",
+            r"\p{N}",
+            r" ?[^\s\p{L}\p{N}]+[\r\n]*",
+            r"\s*[\r\n]+",
+            // Note: \s+(?!\S) doesn't work the same in Rust regex, simplified:
+            r"\s+",
+        ]
+        .join("|");
+
+        let pattern = regex::Regex::new(&pattern_str).expect("bad regex pattern");
+
+        FishTokenizerRust {
+            mergeable_ranks,
+            rank_to_bytes,
+            special_tokens,
+            pattern,
+            semantic_begin_id,
+            im_end_id,
+            interleave_id,
+        }
+    }
+
+    /// Encode text to token IDs using BPE.
+    fn encode(&self, text: &str) -> Vec<usize> {
+        if text.is_empty() {
+            return vec![];
+        }
+
+        // Check if the entire text is a special token
+        if let Some(&id) = self.special_tokens.get(text) {
+            return vec![id];
+        }
+
+        let mut result = Vec::new();
+
+        // Split text into words using the regex pattern
+        for mat in self.pattern.find_iter(text) {
+            let word = mat.as_str();
+            let word_bytes = word.as_bytes();
+
+            // Try to find the whole word as a single token first
+            if let Some(&rank) = self.mergeable_ranks.get(word_bytes) {
+                result.push(rank);
+                continue;
+            }
+
+            // Otherwise, do BPE encoding
+            let encoded = self.bpe_encode(word_bytes);
+            result.extend(encoded);
+        }
+
+        result
+    }
+
+    /// BPE encode a single word (byte sequence) into token IDs.
+    fn bpe_encode(&self, piece: &[u8]) -> Vec<usize> {
+        if piece.len() == 1 {
+            if let Some(&rank) = self.mergeable_ranks.get(piece) {
+                return vec![rank];
+            }
+            // Fallback: unknown single byte
+            return vec![];
+        }
+
+        // Start with each byte as a separate "part"
+        // Each part is represented as a range [start, end) into the original piece
+        let mut parts: Vec<(usize, usize)> = (0..piece.len()).map(|i| (i, i + 1)).collect();
+
+        loop {
+            if parts.len() == 1 {
+                break;
+            }
+
+            // Find the pair with the lowest rank
+            let mut min_rank = usize::MAX;
+            let mut min_idx = usize::MAX;
+
+            for i in 0..parts.len() - 1 {
+                let merged = &piece[parts[i].0..parts[i + 1].1];
+                if let Some(&rank) = self.mergeable_ranks.get(merged) {
+                    if rank < min_rank {
+                        min_rank = rank;
+                        min_idx = i;
+                    }
+                }
+            }
+
+            if min_idx == usize::MAX {
+                break; // No more merges possible
+            }
+
+            // Merge the pair at min_idx
+            let new_part = (parts[min_idx].0, parts[min_idx + 1].1);
+            parts[min_idx] = new_part;
+            parts.remove(min_idx + 1);
+        }
+
+        // Convert parts to token IDs
+        let mut result = Vec::new();
+        for (start, end) in &parts {
+            let token = &piece[*start..*end];
+            if let Some(&rank) = self.mergeable_ranks.get(token) {
+                result.push(rank);
+            }
+            // If not found, skip (shouldn't happen with a complete BPE table)
+        }
+
+        result
+    }
+}
+
+// =====================================================================
+// KV Cache for autoregressive generation
+// =====================================================================
+
+/// KV cache for one slow transformer layer.
+/// Stores K and V for all positions.
+/// K: [N_LOCAL_HEADS, max_seq_len, HEAD_DIM]
+/// V: [N_LOCAL_HEADS, max_seq_len, HEAD_DIM]
+struct SlowKvCache {
+    k: Vec<f32>, // flat: [N_LOCAL_HEADS * max_seq * HEAD_DIM]
+    v: Vec<f32>,
+    max_seq: usize,
+    n_heads: usize,
+    head_dim: usize,
+    len: usize, // current sequence length
+}
+
+impl SlowKvCache {
+    fn new(n_heads: usize, max_seq: usize, head_dim: usize) -> Self {
+        let size = n_heads * max_seq * head_dim;
+        SlowKvCache {
+            k: vec![0.0f32; size],
+            v: vec![0.0f32; size],
+            max_seq,
+            n_heads,
+            head_dim,
+            len: 0,
+        }
+    }
+
+    /// Append K/V vectors for one or more positions.
+    /// k_new: [n_positions, n_heads * head_dim] (flat per position)
+    /// v_new: [n_positions, n_heads * head_dim] (flat per position)
+    fn append(&mut self, k_new: &[f32], v_new: &[f32], n_positions: usize) {
+        let stride = self.n_heads * self.head_dim;
+        assert_eq!(k_new.len(), n_positions * stride);
+        assert_eq!(v_new.len(), n_positions * stride);
+
+        for pos_offset in 0..n_positions {
+            let pos = self.len + pos_offset;
+            assert!(pos < self.max_seq, "KV cache overflow");
+            for h in 0..self.n_heads {
+                for d in 0..self.head_dim {
+                    let new_idx = pos_offset * stride + h * self.head_dim + d;
+                    let cache_idx = h * self.max_seq * self.head_dim + pos * self.head_dim + d;
+                    self.k[cache_idx] = k_new[new_idx];
+                    self.v[cache_idx] = v_new[new_idx];
+                }
+            }
+        }
+        self.len += n_positions;
+    }
+
+    /// Get K value at [head, pos, dim]
+    #[inline]
+    fn get_k(&self, h: usize, pos: usize, d: usize) -> f32 {
+        self.k[h * self.max_seq * self.head_dim + pos * self.head_dim + d]
+    }
+
+    /// Get V value at [head, pos, dim]
+    #[inline]
+    fn get_v(&self, h: usize, pos: usize, d: usize) -> f32 {
+        self.v[h * self.max_seq * self.head_dim + pos * self.head_dim + d]
+    }
+}
+
+// =====================================================================
+// Slow AR single-step with KV cache (for generation)
+// =====================================================================
+
+/// Run one slow transformer layer for a single token position, using KV cache.
+/// x: [1, DIM] as flat f32 (single token hidden state)
+/// Returns: [DIM] (the output hidden state)
+fn run_slow_layer_step_gpu(
+    gpu: &GpuContext,
+    x: &[f32],           // [DIM]
+    gw: &GpuLayerWeights,
+    freqs_cis_at_pos: &[f32], // [HEAD_DIM/2, 2]
+    kv_cache: &mut SlowKvCache,
+) -> Vec<f32> {
+    // 1. RMSNorm before attention (GPU)
+    let x_buf = gpu.upload_f32(x);
+    let norm_out_buf = gpu.alloc_buffer((DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &x_buf,
+        &gw.attn_norm_w,
+        &norm_out_buf,
+        1,
+        DIM as u32,
+        NORM_EPS,
+    );
+    let x_norm = gpu.read_f32(&norm_out_buf, DIM);
+
+    // 2. QKV projection (GPU matvec)
+    let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM; // 4096
+    let qkv = gpu.matvec_f32(&gw.wqkv, &x_norm, qkv_out_size, DIM);
+
+    // 3. Split Q, K, V
+    let q_size = N_HEAD * HEAD_DIM;       // 2048
+    let kv_size = N_LOCAL_HEADS * HEAD_DIM; // 1024
+
+    let q_flat = &qkv[0..q_size];
+    let k_flat = &qkv[q_size..q_size + kv_size];
+    let v_flat = &qkv[q_size + kv_size..q_size + 2 * kv_size];
+
+    // 4. QK norm (per-head RMSNorm on CPU)
+    let q_3d_vec: Vec<f32> = q_flat.to_vec();
+    let k_3d_vec: Vec<f32> = k_flat.to_vec();
+
+    // Per-head RMSNorm for Q: [N_HEAD, HEAD_DIM]
+    let mut q_normed = vec![0.0f32; q_size];
+    for h in 0..N_HEAD {
+        let start = h * HEAD_DIM;
+        let mut mean_sq: f32 = 0.0;
+        for d in 0..HEAD_DIM {
+            let v = q_3d_vec[start + d];
+            mean_sq += v * v;
+        }
+        mean_sq /= HEAD_DIM as f32;
+        let scale = 1.0 / (mean_sq + NORM_EPS).sqrt();
+        for d in 0..HEAD_DIM {
+            q_normed[start + d] = q_3d_vec[start + d] * scale * gw.q_norm_w[d];
+        }
+    }
+
+    // Per-head RMSNorm for K: [N_LOCAL_HEADS, HEAD_DIM]
+    let mut k_normed = vec![0.0f32; kv_size];
+    for h in 0..N_LOCAL_HEADS {
+        let start = h * HEAD_DIM;
+        let mut mean_sq: f32 = 0.0;
+        for d in 0..HEAD_DIM {
+            let v = k_3d_vec[start + d];
+            mean_sq += v * v;
+        }
+        mean_sq /= HEAD_DIM as f32;
+        let scale = 1.0 / (mean_sq + NORM_EPS).sqrt();
+        for d in 0..HEAD_DIM {
+            k_normed[start + d] = k_3d_vec[start + d] * scale * gw.k_norm_w[d];
+        }
+    }
+
+    // 5. RoPE (GPU) for single position
+    let freqs_buf = gpu.upload_f32(freqs_cis_at_pos);
+
+    let q_buf_rope = gpu.upload_f32(&q_normed);
+    let q_rope_buf = gpu.alloc_buffer((q_size * 4) as u64);
+    gpu.gpu_rope(
+        &q_buf_rope,
+        &freqs_buf,
+        &q_rope_buf,
+        1,
+        N_HEAD as u32,
+        HEAD_DIM as u32,
+    );
+    let q_rope = gpu.read_f32(&q_rope_buf, q_size);
+
+    let k_buf_rope = gpu.upload_f32(&k_normed);
+    let k_rope_buf = gpu.alloc_buffer((kv_size * 4) as u64);
+    gpu.gpu_rope(
+        &k_buf_rope,
+        &freqs_buf,
+        &k_rope_buf,
+        1,
+        N_LOCAL_HEADS as u32,
+        HEAD_DIM as u32,
+    );
+    let k_rope = gpu.read_f32(&k_rope_buf, kv_size);
+
+    // 6. Update KV cache with new K, V (V is not RoPE'd)
+    kv_cache.append(&k_rope, v_flat, 1);
+    let kv_len = kv_cache.len;
+
+    // 7. Attention: Q @ K^T * scale -> softmax -> @ V
+    let gqa_ratio = N_HEAD / N_LOCAL_HEADS;
+    let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+
+    let mut attn_out = vec![0.0f32; N_HEAD * HEAD_DIM];
+
+    for h in 0..N_HEAD {
+        let kv_h = h / gqa_ratio;
+
+        // Attention scores: [kv_len]
+        let mut scores = vec![0.0f32; kv_len];
+        for ki in 0..kv_len {
+            let mut dot = 0.0f32;
+            for d in 0..HEAD_DIM {
+                dot += q_rope[h * HEAD_DIM + d] * kv_cache.get_k(kv_h, ki, d);
+            }
+            scores[ki] = dot * scale;
+        }
+
+        // Softmax
+        let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_exp = 0.0f32;
+        for s in scores.iter_mut() {
+            *s = (*s - max_score).exp();
+            sum_exp += *s;
+        }
+        for s in scores.iter_mut() {
+            *s /= sum_exp;
+        }
+
+        // Weighted sum of V
+        for d in 0..HEAD_DIM {
+            let mut val = 0.0f32;
+            for ki in 0..kv_len {
+                val += scores[ki] * kv_cache.get_v(kv_h, ki, d);
+            }
+            attn_out[h * HEAD_DIM + d] = val;
+        }
+    }
+
+    // 8. Output projection (GPU matvec): wo[DIM, N_HEAD*HEAD_DIM] @ attn_out
+    let proj = gpu.matvec_f32(&gw.wo, &attn_out, DIM, N_HEAD * HEAD_DIM);
+
+    // 9. Residual
+    let mut h: Vec<f32> = x.iter().zip(proj.iter()).map(|(a, b)| a + b).collect();
+
+    // ========== FFN ==========
+
+    // 10. RMSNorm (GPU)
+    let h_buf = gpu.upload_f32(&h);
+    let h_norm_buf = gpu.alloc_buffer((DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &h_buf,
+        &gw.ffn_norm_w,
+        &h_norm_buf,
+        1,
+        DIM as u32,
+        NORM_EPS,
+    );
+    let h_norm = gpu.read_f32(&h_norm_buf, DIM);
+
+    // 11. SwiGLU (GPU)
+    let gate = gpu.matvec_f32(&gw.w1, &h_norm, INTERMEDIATE_SIZE, DIM);
+    let up = gpu.matvec_f32(&gw.w3, &h_norm, INTERMEDIATE_SIZE, DIM);
+
+    let gate_buf = gpu.upload_f32(&gate);
+    let up_buf = gpu.upload_f32(&up);
+    let gate_up_buf = gpu.alloc_buffer((INTERMEDIATE_SIZE * 4) as u64);
+    gpu.gpu_silu_mul(&gate_buf, &up_buf, &gate_up_buf, INTERMEDIATE_SIZE as u32);
+    let gate_up = gpu.read_f32(&gate_up_buf, INTERMEDIATE_SIZE);
+
+    let ffn_out = gpu.matvec_f32(&gw.w2, &gate_up, DIM, INTERMEDIATE_SIZE);
+
+    // 12. Residual
+    for i in 0..DIM {
+        h[i] += ffn_out[i];
+    }
+
+    h
+}
+
+/// Run one slow transformer layer for MULTIPLE tokens during prefill.
+/// Uses run_layer_gpu but also populates the KV cache.
+fn prefill_slow_layer_gpu(
+    gpu: &GpuContext,
+    x: &Array2<f32>,
+    gw: &GpuLayerWeights,
+    _freqs_cis: &Array3<f32>,
+    freqs_gpu: &metal::Buffer,
+    kv_cache: &mut SlowKvCache,
+) -> Array2<f32> {
+    let seq_len = x.nrows();
+
+    // Run the full layer (same as run_layer_gpu)
+    let x_flat = x.as_slice().unwrap();
+    let x_buf = gpu.upload_f32(x_flat);
+    let norm_out_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
+    gpu.gpu_rms_norm(
+        &x_buf,
+        &gw.attn_norm_w,
+        &norm_out_buf,
+        seq_len as u32,
+        DIM as u32,
+        NORM_EPS,
+    );
+
+    let x_norm_data = gpu.read_f32(&norm_out_buf, seq_len * DIM);
+    let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM;
+
+    let mut qkv_flat = vec![0.0f32; seq_len * qkv_out_size];
+    for s in 0..seq_len {
+        let row_start = s * DIM;
+        let row_end = row_start + DIM;
+        let row_result = gpu.matvec_f32(
+            &gw.wqkv,
+            &x_norm_data[row_start..row_end],
+            qkv_out_size,
+            DIM,
+        );
+        qkv_flat[s * qkv_out_size..(s + 1) * qkv_out_size].copy_from_slice(&row_result);
+    }
+
+    let q_size = N_HEAD * HEAD_DIM;
+    let kv_size = N_LOCAL_HEADS * HEAD_DIM;
+
+    let mut q_3d = Array3::<f32>::zeros((seq_len, N_HEAD, HEAD_DIM));
+    let mut k_3d = Array3::<f32>::zeros((seq_len, N_LOCAL_HEADS, HEAD_DIM));
+    let mut v_3d = Array3::<f32>::zeros((seq_len, N_LOCAL_HEADS, HEAD_DIM));
+
+    for s in 0..seq_len {
+        let base = s * qkv_out_size;
+        for i in 0..q_size {
+            let h = i / HEAD_DIM;
+            let d = i % HEAD_DIM;
+            q_3d[[s, h, d]] = qkv_flat[base + i];
+        }
+        for i in 0..kv_size {
+            let h = i / HEAD_DIM;
+            let d = i % HEAD_DIM;
+            k_3d[[s, h, d]] = qkv_flat[base + q_size + i];
+            v_3d[[s, h, d]] = qkv_flat[base + q_size + kv_size + i];
+        }
+    }
+
+    let q_normed = per_head_rms_norm(&q_3d, &Array1::from(gw.q_norm_w.clone()), NORM_EPS);
+    let k_normed = per_head_rms_norm(&k_3d, &Array1::from(gw.k_norm_w.clone()), NORM_EPS);
+
+    // RoPE (GPU)
+    let q_flat_vec: Vec<f32> = q_normed.iter().cloned().collect();
+    let k_flat_vec: Vec<f32> = k_normed.iter().cloned().collect();
+
+    let q_buf = gpu.upload_f32(&q_flat_vec);
+    let k_buf = gpu.upload_f32(&k_flat_vec);
+    let q_rope_buf = gpu.alloc_buffer((seq_len * N_HEAD * HEAD_DIM * 4) as u64);
+    let k_rope_buf = gpu.alloc_buffer((seq_len * N_LOCAL_HEADS * HEAD_DIM * 4) as u64);
+
+    gpu.gpu_rope(&q_buf, freqs_gpu, &q_rope_buf, seq_len as u32, N_HEAD as u32, HEAD_DIM as u32);
+    gpu.gpu_rope(&k_buf, freqs_gpu, &k_rope_buf, seq_len as u32, N_LOCAL_HEADS as u32, HEAD_DIM as u32);
+
+    let q_rope_data = gpu.read_f32(&q_rope_buf, seq_len * N_HEAD * HEAD_DIM);
+    let k_rope_data = gpu.read_f32(&k_rope_buf, seq_len * N_LOCAL_HEADS * HEAD_DIM);
+
+    // Store K, V into cache (K is after RoPE, V is raw)
+    let v_flat_vec: Vec<f32> = v_3d.iter().cloned().collect();
+    kv_cache.append(&k_rope_data, &v_flat_vec, seq_len);
+
+    // GQA causal attention
+    let q_rope = Array3::from_shape_vec((seq_len, N_HEAD, HEAD_DIM), q_rope_data).expect("reshape q_rope");
+    let k_rope = Array3::from_shape_vec((seq_len, N_LOCAL_HEADS, HEAD_DIM), k_rope_data).expect("reshape k_rope");
+
+    let attn_out = gqa_causal_attention(&q_rope, &k_rope, &v_3d, N_HEAD, N_LOCAL_HEADS, HEAD_DIM);
+
+    // Output projection + residual
+    let attn_flat = attn_out.as_slice().unwrap();
+    let attn_cols = N_HEAD * HEAD_DIM;
+    let mut proj = Array2::<f32>::zeros((seq_len, DIM));
+    for s in 0..seq_len {
+        let row_start = s * attn_cols;
+        let row_end = row_start + attn_cols;
+        let row_result = gpu.matvec_f32(&gw.wo, &attn_flat[row_start..row_end], DIM, attn_cols);
+        for j in 0..DIM {
+            proj[[s, j]] = row_result[j];
+        }
+    }
+
+    let h = x + &proj;
+
+    // FFN
+    let h_flat = h.as_slice().unwrap();
+    let h_buf = gpu.upload_f32(h_flat);
+    let h_norm_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
+    gpu.gpu_rms_norm(&h_buf, &gw.ffn_norm_w, &h_norm_buf, seq_len as u32, DIM as u32, NORM_EPS);
+    let h_norm_data = gpu.read_f32(&h_norm_buf, seq_len * DIM);
+
+    let mut gate_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
+    let mut up_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
+    for s in 0..seq_len {
+        let row_start = s * DIM;
+        let row_end = row_start + DIM;
+        let gate_row = gpu.matvec_f32(&gw.w1, &h_norm_data[row_start..row_end], INTERMEDIATE_SIZE, DIM);
+        let up_row = gpu.matvec_f32(&gw.w3, &h_norm_data[row_start..row_end], INTERMEDIATE_SIZE, DIM);
+        gate_flat[s * INTERMEDIATE_SIZE..(s + 1) * INTERMEDIATE_SIZE].copy_from_slice(&gate_row);
+        up_flat[s * INTERMEDIATE_SIZE..(s + 1) * INTERMEDIATE_SIZE].copy_from_slice(&up_row);
+    }
+
+    let total_intermediate = (seq_len * INTERMEDIATE_SIZE) as u32;
+    let gate_buf = gpu.upload_f32(&gate_flat);
+    let up_buf = gpu.upload_f32(&up_flat);
+    let gate_up_buf = gpu.alloc_buffer((seq_len * INTERMEDIATE_SIZE * 4) as u64);
+    gpu.gpu_silu_mul(&gate_buf, &up_buf, &gate_up_buf, total_intermediate);
+    let gate_up_data = gpu.read_f32(&gate_up_buf, seq_len * INTERMEDIATE_SIZE);
+
+    let mut ffn_out = Array2::<f32>::zeros((seq_len, DIM));
+    for s in 0..seq_len {
+        let row_start = s * INTERMEDIATE_SIZE;
+        let row_end = row_start + INTERMEDIATE_SIZE;
+        let ffn_row = gpu.matvec_f32(&gw.w2, &gate_up_data[row_start..row_end], DIM, INTERMEDIATE_SIZE);
+        for j in 0..DIM {
+            ffn_out[[s, j]] = ffn_row[j];
+        }
+    }
+
+    &h + &ffn_out
+}
+
+// =====================================================================
+// Sampling functions
+// =====================================================================
+
+/// Sample from logits with temperature, top-k, and top-p.
+fn sample_logits(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut rand_chacha::ChaCha8Rng,
+) -> usize {
+    let n = logits.len();
+
+    // Temperature scaling
+    let scaled: Vec<f32> = logits.iter().map(|&l| l / temperature.max(1e-5)).collect();
+
+    // Top-K: get indices sorted by logit value descending
+    let mut indexed: Vec<(usize, f32)> = scaled.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+    indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let k = if top_k > 0 && top_k < n { top_k } else { n };
+    indexed.truncate(k);
+
+    // Softmax over top-k
+    let max_val = indexed[0].1;
+    let mut probs: Vec<f32> = indexed.iter().map(|(_, v)| (v - max_val).exp()).collect();
+    let sum: f32 = probs.iter().sum();
+    for p in probs.iter_mut() {
+        *p /= sum;
+    }
+
+    // Top-P (nucleus sampling)
+    let mut cum_prob = 0.0f32;
+    let mut cutoff = probs.len();
+    for (i, &p) in probs.iter().enumerate() {
+        cum_prob += p;
+        if cum_prob > top_p {
+            cutoff = i + 1;
+            break;
+        }
+    }
+    probs.truncate(cutoff);
+    indexed.truncate(cutoff);
+
+    // Renormalize
+    let sum: f32 = probs.iter().sum();
+    for p in probs.iter_mut() {
+        *p /= sum;
+    }
+
+    // Sample using Gumbel trick (same as Python's multinomial_sample_one_no_sync)
+    let mut best_idx = 0;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &p) in probs.iter().enumerate() {
+        if p > 0.0 {
+            // Gumbel noise: -log(-log(U)) where U ~ Uniform(0,1)
+            let u: f32 = rng.gen_range(1e-10f32..1.0f32);
+            let gumbel = p.ln() - (-u.ln()).ln();
+            if gumbel > best_val {
+                best_val = gumbel;
+                best_idx = i;
+            }
+        }
+    }
+
+    indexed[best_idx].0
+}
+
+// =====================================================================
+// Generate mode: end-to-end text-to-speech
+// =====================================================================
+
+struct GenerateConfig {
+    export_dir: PathBuf,
+    checkpoint_dir: PathBuf,
+    text: String,
+    output: PathBuf,
+    reference_codes_path: PathBuf,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+}
+
+fn run_generate(config: &GenerateConfig) {
+    println!("=== Generate Mode: End-to-end text-to-speech ===\n");
+    let total_start = Instant::now();
+
+    // ========== STEP 1: TOKENIZER ==========
+    println!("Step 1: Loading tokenizer...");
+    let tokenizer = FishTokenizerRust::load(&config.checkpoint_dir);
+
+    // Encode text
+    let text_tokens = tokenizer.encode(&config.text);
+    println!("  Text: \"{}\"", config.text);
+    println!("  Tokens: {:?}", text_tokens);
+    println!("  Token count: {}", text_tokens.len());
+
+    // ========== STEP 2: LOAD REFERENCE CODES ==========
+    println!("\nStep 2: Loading reference codes...");
+    let ref_file = fs::File::open(&config.reference_codes_path)
+        .unwrap_or_else(|e| panic!("Cannot open {}: {}", config.reference_codes_path.display(), e));
+    let ref_codes_nd: ndarray::ArrayD<i64> =
+        ndarray::ArrayD::<i64>::read_npy(BufReader::new(ref_file))
+            .expect("Failed to parse reference codes .npy");
+    let ref_shape: Vec<usize> = ref_codes_nd.shape().to_vec();
+    println!("  Reference codes shape: {:?}", ref_shape);
+    assert_eq!(ref_shape.len(), 2, "Expected 2D reference codes [10, T]");
+    assert_eq!(ref_shape[0], NUM_CODEBOOKS, "Expected {} codebooks, got {}", NUM_CODEBOOKS, ref_shape[0]);
+    let ref_t_len = ref_shape[1];
+    let ref_codes_raw: Vec<i64> = ref_codes_nd.into_raw_vec();
+
+    // ========== STEP 3: BUILD PROMPT ==========
+    println!("\nStep 3: Building prompt...");
+
+    // Prompt format:
+    // <|interleave|> <|speaker:0|>(as text tokens) [ref semantic tokens] <|im_end|> <|speaker:0|>(as text tokens) [text tokens]
+    //
+    // Note: <|speaker:0|> is not a special token, so it's tokenized as regular text
+    let speaker_tokens = tokenizer.encode("<|speaker:0|>");
+    println!("  Speaker tokens: {:?}", speaker_tokens);
+
+    let mut prompt_row0: Vec<i64> = Vec::new();
+
+    // <|interleave|>
+    prompt_row0.push(tokenizer.interleave_id as i64);
+
+    // <|speaker:0|> (for reference)
+    for &t in &speaker_tokens {
+        prompt_row0.push(t as i64);
+    }
+
+    let vq_start = prompt_row0.len(); // where VQ tokens begin
+
+    // Reference semantic tokens (row 0 of reference codes + semantic_begin_id)
+    for t in 0..ref_t_len {
+        let code_val = ref_codes_raw[0 * ref_t_len + t]; // row 0, col t
+        prompt_row0.push(code_val + SEMANTIC_BEGIN_ID);
+    }
+
+    let vq_end = prompt_row0.len(); // where VQ tokens end
+
+    // <|im_end|>
+    prompt_row0.push(tokenizer.im_end_id as i64);
+
+    // <|speaker:0|> (for generation text)
+    for &t in &speaker_tokens {
+        prompt_row0.push(t as i64);
+    }
+
+    // Text tokens
+    for &t in &text_tokens {
+        prompt_row0.push(t as i64);
+    }
+
+    let prompt_len = prompt_row0.len();
+    println!("  Prompt length: {} tokens", prompt_len);
+    println!("  VQ range: {}..{} ({} tokens)", vq_start, vq_end, vq_end - vq_start);
+
+    // Build multi-codebook prompt: [11, prompt_len]
+    // Row 0: token IDs
+    // Rows 1-10: codebook indices at VQ positions, 0 elsewhere
+    let mut prompt_multi: Vec<Vec<i64>> = vec![vec![0i64; prompt_len]; NUM_CODEBOOKS + 1];
+    for t in 0..prompt_len {
+        prompt_multi[0][t] = prompt_row0[t];
+    }
+    for cb in 0..NUM_CODEBOOKS {
+        for t_offset in 0..ref_t_len {
+            let pos = vq_start + t_offset;
+            prompt_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
+        }
+    }
+
+    // ========== STEP 4: INITIALIZE GPU & LOAD WEIGHTS ==========
+    println!("\nStep 4: Initializing GPU and loading weights...");
+    let gpu_init_start = Instant::now();
+    let gpu = GpuContext::new();
+    println!("  GPU initialized in {:.1}ms", gpu_init_start.elapsed().as_secs_f64() * 1000.0);
+
+    let model = ModelBin::open(&config.export_dir);
+
+    // Load embeddings
+    println!("  Loading embeddings...");
+    let embeddings = model.load_2d("embeddings.weight"); // [155776, 1024]
+    let codebook_embeddings_2d = model.load_2d("codebook_embeddings.weight"); // [40960, 1024]
+
+    // Upload slow AR layer weights
+    println!("  Uploading slow AR weights to GPU...");
+    let upload_start = Instant::now();
+    let mut gpu_layers: Vec<GpuLayerWeights> = Vec::with_capacity(N_LAYERS);
+    for layer_idx in 0..N_LAYERS {
+        let prefix = format!("layers.{}.", layer_idx);
+        let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix));
+        let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));
+        let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));
+        let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));
+        let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));
+        let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix));
+        let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix));
+        let q_norm_w = model.load_1d(&format!("{}attention.q_norm.weight", prefix));
+        let k_norm_w = model.load_1d(&format!("{}attention.k_norm.weight", prefix));
+
+        gpu_layers.push(GpuLayerWeights {
+            wqkv: gpu.upload_bytes(&wqkv_bytes),
+            wo: gpu.upload_bytes(&wo_bytes),
+            w1: gpu.upload_bytes(&w1_bytes),
+            w3: gpu.upload_bytes(&w3_bytes),
+            w2: gpu.upload_bytes(&w2_bytes),
+            attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+            ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+            q_norm_w: q_norm_w.to_vec(),
+            k_norm_w: k_norm_w.to_vec(),
+        });
+    }
+    println!("  Slow AR weights uploaded in {:.1}ms", upload_start.elapsed().as_secs_f64() * 1000.0);
+
+    // Load norm + output weights
+    let norm_w = model.load_1d("norm.weight");
+    let norm_w_buf = gpu.upload_f32(norm_w.as_slice().unwrap());
+    let (output_w_bytes, _) = model.load_raw_bf16("output.weight");
+    let output_w_buf = gpu.upload_bytes(&output_w_bytes);
+
+    // Load fast AR weights
+    println!("  Uploading fast AR weights to GPU...");
+    let mut fast_gpu_layers: Vec<GpuFastLayerWeights> = Vec::with_capacity(N_FAST_LAYERS);
+    for layer_idx in 0..N_FAST_LAYERS {
+        let prefix = format!("fast_layers.{}.", layer_idx);
+        let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix));
+        let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));
+        let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));
+        let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));
+        let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));
+        let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix));
+        let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix));
+
+        fast_gpu_layers.push(GpuFastLayerWeights {
+            wqkv: gpu.upload_bytes(&wqkv_bytes),
+            wo: gpu.upload_bytes(&wo_bytes),
+            w1: gpu.upload_bytes(&w1_bytes),
+            w3: gpu.upload_bytes(&w3_bytes),
+            w2: gpu.upload_bytes(&w2_bytes),
+            attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+            ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+        });
+    }
+
+    let fast_norm_w = model.load_1d("fast_norm.weight");
+    let fast_norm_w_buf = gpu.upload_f32(fast_norm_w.as_slice().unwrap());
+    let (fast_output_bytes, _) = model.load_raw_bf16("fast_output.weight");
+    let fast_output_buf = gpu.upload_bytes(&fast_output_bytes);
+    let fast_embeddings_2d = model.load_2d("fast_embeddings.weight"); // [4096, 1024]
+
+    let total_weight_ms = gpu_init_start.elapsed().as_secs_f64() * 1000.0;
+    println!("  Total weight loading: {:.1}ms", total_weight_ms);
+
+    // ========== STEP 5: EMBEDDING (PREFILL) ==========
+    println!("\nStep 5: Computing embeddings for prompt...");
+
+    let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
+
+    // Build x: [prompt_len, DIM]
+    let mut x = Array2::<f32>::zeros((prompt_len, DIM));
+    for t in 0..prompt_len {
+        let token_id = prompt_multi[0][t] as usize;
+        assert!(token_id < embeddings.nrows(), "token_id {} out of range", token_id);
+
+        // Base embedding
+        for d in 0..DIM {
+            x[[t, d]] = embeddings[[token_id, d]];
+        }
+
+        // Check if this is a semantic token position
+        let is_semantic = token_id >= tokenizer.semantic_begin_id
+            && token_id <= (tokenizer.semantic_begin_id + 4095);
+
+        if is_semantic {
+            // Add codebook embeddings: sum over all codebooks
+            let mut vq_sum = vec![0.0f32; DIM];
+            for cb in 0..NUM_CODEBOOKS {
+                let cb_token = prompt_multi[cb + 1][t] as usize;
+                let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                assert!(emb_row < codebook_embeddings_2d.nrows(),
+                    "codebook embedding row {} out of range (max {})",
+                    emb_row, codebook_embeddings_2d.nrows());
+                for d in 0..DIM {
+                    vq_sum[d] += codebook_embeddings_2d[[emb_row, d]];
+                }
+            }
+
+            // Add VQ embeddings to base embedding, then scale
+            for d in 0..DIM {
+                x[[t, d]] = (x[[t, d]] + vq_sum[d]) * scale_factor;
+            }
+        }
+    }
+    // Keep codebook_embeddings_2d alive for decode steps
+
+    println!("  Embeddings computed. Shape: [{}, {}]", x.nrows(), x.ncols());
+    println!("  Sample: [{:.4}, {:.4}, {:.4}, {:.4}]", x[[0,0]], x[[0,1]], x[[0,2]], x[[0,3]]);
+
+    // ========== STEP 6: PREFILL (28 layers) ==========
+    println!("\nStep 6: Prefill ({} tokens through {} layers)...", prompt_len, N_LAYERS);
+
+    let max_seq_len = prompt_len + config.max_tokens + 10;
+    let freqs_cis = precompute_freqs_cis(max_seq_len, HEAD_DIM, ROPE_BASE);
+
+    // Extract freqs for the prompt positions
+    let prompt_freqs: Vec<f32> = freqs_cis
+        .slice(s![0..prompt_len, .., ..])
+        .iter()
+        .cloned()
+        .collect();
+    let prompt_freqs_gpu = gpu.upload_f32(&prompt_freqs);
+
+    // Initialize KV caches for all slow layers
+    let mut slow_kv_caches: Vec<SlowKvCache> = (0..N_LAYERS)
+        .map(|_| SlowKvCache::new(N_LOCAL_HEADS, max_seq_len, HEAD_DIM))
+        .collect();
+
+    let prefill_start = Instant::now();
+    for layer_idx in 0..N_LAYERS {
+        x = prefill_slow_layer_gpu(
+            &gpu,
+            &x,
+            &gpu_layers[layer_idx],
+            &freqs_cis.slice(s![0..prompt_len, .., ..]).to_owned(),
+            &prompt_freqs_gpu,
+            &mut slow_kv_caches[layer_idx],
+        );
+        if layer_idx % 7 == 0 || layer_idx == N_LAYERS - 1 {
+            println!("  Layer {} done", layer_idx);
+        }
+    }
+    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+    println!("  Prefill completed in {:.0}ms ({:.0}ms/layer)", prefill_ms, prefill_ms / N_LAYERS as f64);
+
+    // Get the last hidden state (pre-norm) for the first generation step
+    let mut last_hidden: Vec<f32> = x.row(prompt_len - 1).to_vec();
+
+    // Compute logits from the last position to get the first generated token
+    let hidden_buf = gpu.upload_f32(&last_hidden);
+    let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+    gpu.gpu_rms_norm(&hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+    let hidden_normed = gpu.read_f32(&normed_buf, DIM);
+    let logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
+
+    // ========== STEP 7: AUTOREGRESSIVE GENERATION ==========
+    println!("\nStep 7: Autoregressive generation (max {} tokens)...", config.max_tokens);
+
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
+    let fast_freqs_cis = precompute_freqs_cis(NUM_CODEBOOKS, FAST_HEAD_DIM, ROPE_BASE);
+
+    let mut all_codes: Vec<Vec<i64>> = Vec::new(); // each entry is [10] codebook indices
+
+    let mut current_logits = logits;
+    let mut current_pos = prompt_len; // next position to write
+
+    let gen_start = Instant::now();
+    let mut tokens_generated = 0usize;
+
+    for step in 0..config.max_tokens {
+        // Sample from slow AR logits
+        let semantic_token = sample_logits(
+            &current_logits,
+            config.temperature,
+            config.top_k,
+            config.top_p,
+            &mut rng,
+        );
+
+        // Check stopping condition
+        if semantic_token == tokenizer.im_end_id {
+            println!("  Step {}: <im_end> reached. Stopping.", step);
+            break;
+        }
+
+        tokens_generated += 1;
+
+        // Fast AR: generate 10 codebook indices
+        let codebook_0 = if semantic_token >= tokenizer.semantic_begin_id
+            && semantic_token <= tokenizer.semantic_begin_id + 4095
+        {
+            (semantic_token - tokenizer.semantic_begin_id) as i64
+        } else {
+            0i64
+        };
+
+        // Initialize fast KV caches
+        let mut fast_kv_caches: Vec<FastKvCache> = (0..N_FAST_LAYERS).map(|_| FastKvCache::new()).collect();
+
+        // Step 0: Feed slow hidden into fast AR
+        // last_hidden is the pre-norm hidden state from the slow AR
+        // (fast_project_in is Identity since fast_dim == dim)
+        let mut fast_h = last_hidden.clone();
+
+        for layer_idx in 0..N_FAST_LAYERS {
+            let freq_slice: Vec<f32> = fast_freqs_cis
+                .slice(s![0..1, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+            fast_h = run_fast_layer_step_gpu(
+                &gpu,
+                &fast_h,
+                &fast_gpu_layers[layer_idx],
+                &freq_slice,
+                &mut fast_kv_caches[layer_idx],
+                0,
+            );
+        }
+
+        let mut codebook_indices: Vec<i64> = vec![codebook_0];
+
+        // Steps 1-9
+        for codebook_idx in 1..NUM_CODEBOOKS {
+            let prev_token = codebook_indices.last().unwrap().clone() as usize;
+
+            // Embed previous codebook token
+            let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
+            let mut fast_h = emb;
+
+            let freq_slice: Vec<f32> = fast_freqs_cis
+                .slice(s![codebook_idx..codebook_idx + 1, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+
+            for layer_idx in 0..N_FAST_LAYERS {
+                fast_h = run_fast_layer_step_gpu(
+                    &gpu,
+                    &fast_h,
+                    &fast_gpu_layers[layer_idx],
+                    &freq_slice,
+                    &mut fast_kv_caches[layer_idx],
+                    codebook_idx,
+                );
+            }
+
+            // Final norm + output projection
+            let h_buf = gpu.upload_f32(&fast_h);
+            let h_normed_buf = gpu.alloc_buffer((FAST_DIM * 4) as u64);
+            gpu.gpu_rms_norm(&h_buf, &fast_norm_w_buf, &h_normed_buf, 1, FAST_DIM as u32, NORM_EPS);
+            let h_normed = gpu.read_f32(&h_normed_buf, FAST_DIM);
+
+            let fast_logits = gpu.matvec_f32(&fast_output_buf, &h_normed, CODEBOOK_SIZE, FAST_DIM);
+
+            // Sample from first 1024 logits
+            let short_logits = &fast_logits[..1024];
+            let token = sample_logits(
+                short_logits,
+                config.temperature,
+                config.top_k,
+                config.top_p,
+                &mut rng,
+            );
+            codebook_indices.push(token as i64);
+        }
+
+        all_codes.push(codebook_indices.clone());
+
+        if step < 5 || step % 20 == 0 {
+            println!(
+                "  Step {}: semantic_token={} codebooks={:?}",
+                step, semantic_token, codebook_indices
+            );
+        }
+
+        // Prepare for next slow AR step:
+        // Embed the new token (with codebook information)
+        let mut new_embedding = vec![0.0f32; DIM];
+
+        // Base embedding from main vocabulary
+        assert!(semantic_token < embeddings.nrows(), "semantic_token {} out of range", semantic_token);
+        for d in 0..DIM {
+            new_embedding[d] = embeddings[[semantic_token, d]];
+        }
+
+        // Check if this is a semantic token position
+        let is_semantic = semantic_token >= tokenizer.semantic_begin_id
+            && semantic_token <= tokenizer.semantic_begin_id + 4095;
+
+        if is_semantic {
+            // Add codebook embeddings: sum over all codebooks
+            // codebook_embeddings(inp[:, i+1] + i * codebook_size) for i in 0..num_codebooks
+            for cb in 0..NUM_CODEBOOKS {
+                let cb_token = codebook_indices[cb] as usize;
+                let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                for d in 0..DIM {
+                    new_embedding[d] += codebook_embeddings_2d[[emb_row, d]];
+                }
+            }
+            // Scale by 1/sqrt(num_codebooks + 1) for scale_codebook_embeddings=true
+            for d in 0..DIM {
+                new_embedding[d] *= scale_factor;
+            }
+        }
+
+        // Run the new token through 28 slow AR layers (single token decode with KV cache)
+        let freqs_at_pos: Vec<f32> = freqs_cis
+            .slice(s![current_pos..current_pos + 1, .., ..])
+            .iter()
+            .cloned()
+            .collect();
+
+        let mut h = new_embedding;
+        for layer_idx in 0..N_LAYERS {
+            h = run_slow_layer_step_gpu(
+                &gpu,
+                &h,
+                &gpu_layers[layer_idx],
+                &freqs_at_pos,
+                &mut slow_kv_caches[layer_idx],
+            );
+        }
+
+        last_hidden = h;
+
+        // Compute logits for next step
+        let h_buf = gpu.upload_f32(&last_hidden);
+        let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+        gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+        let h_normed = gpu.read_f32(&normed_buf, DIM);
+        current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+
+        current_pos += 1;
+    }
+
+    let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
+    println!("\n  Generated {} tokens in {:.0}ms ({:.0}ms/token)",
+        tokens_generated, gen_ms, if tokens_generated > 0 { gen_ms / tokens_generated as f64 } else { 0.0 });
+
+    if all_codes.is_empty() {
+        println!("  No codes generated! Cannot produce audio.");
+        return;
+    }
+
+    // ========== STEP 8: DAC DECODE ==========
+    println!("\nStep 8: DAC decode ({} frames, {} codebooks)...", all_codes.len(), NUM_CODEBOOKS);
+
+    let codec = CodecBin::open(&config.export_dir);
+    let t_len = all_codes.len();
+
+    // Build codes array: [1, 10, T] flattened row-major
+    let mut codes_raw: Vec<i64> = vec![0; NUM_CODEBOOKS * t_len];
+    for t in 0..t_len {
+        for cb in 0..NUM_CODEBOOKS {
+            codes_raw[cb * t_len + t] = all_codes[t][cb];
+        }
+    }
+
+    // Step 8a: Codebook lookup
+    println!("  8a: Codebook lookup...");
+    let sem_cb = codec.load_flat("quantizer.semantic_quantizer.quantizers.0.codebook.weight");
+    let sem_cb_data = sem_cb.0;
+    let sem_codebook_size = 4096usize;
+    let codebook_dim = 8usize;
+    let out_dim = 1024usize;
+
+    let sem_indices: Vec<i64> = (0..t_len)
+        .map(|t| codes_raw[0 * t_len + t].min((sem_codebook_size - 1) as i64))
+        .collect();
+    let sem_embed = codebook_lookup(&sem_indices, &sem_cb_data, sem_codebook_size, codebook_dim);
+
+    let (sem_out_w, _, _, _) = codec.load_3d("quantizer.semantic_quantizer.quantizers.0.out_proj.weight");
+    let sem_out_b = codec.load_1d("quantizer.semantic_quantizer.quantizers.0.out_proj.bias");
+    let z_q_semantic = out_proj_conv1d(&sem_embed, &sem_out_w, &sem_out_b, out_dim, codebook_dim);
+
+    let res_codebook_size = 1024usize;
+    let mut z_q_residual = Tensor3D::zeros(1, out_dim, t_len);
+    for cb in 0..9 {
+        let cb_name = format!("quantizer.quantizer.quantizers.{}.codebook.weight", cb);
+        let cb_data = codec.load_flat(&cb_name).0;
+        let indices: Vec<i64> = (0..t_len)
+            .map(|t| codes_raw[(cb + 1) * t_len + t].min((res_codebook_size - 1) as i64))
+            .collect();
+        let embed = codebook_lookup(&indices, &cb_data, res_codebook_size, codebook_dim);
+        let out_w_name = format!("quantizer.quantizer.quantizers.{}.out_proj.weight", cb);
+        let out_b_name = format!("quantizer.quantizer.quantizers.{}.out_proj.bias", cb);
+        let (out_w, _, _, _) = codec.load_3d(&out_w_name);
+        let out_b = codec.load_1d(&out_b_name);
+        let z_q_i = out_proj_conv1d(&embed, &out_w, &out_b, out_dim, codebook_dim);
+        for i in 0..z_q_residual.data.len() {
+            z_q_residual.data[i] += z_q_i.data[i];
+        }
+    }
+    let z_q = tensor_add(&z_q_semantic, &z_q_residual);
+    println!("  z_q shape: [1, {}, {}]", z_q.d1, z_q.d2);
+
+    // Step 8b: Post-module transformer
+    println!("  8b: Post-module transformer...");
+    let z_q = quantizer_post_module_transformer(&z_q, &codec, "quantizer.post_module", 1024, 16, 8);
+
+    // Step 8c: Quantizer upsample
+    println!("  8c: Quantizer upsample...");
+    let z_q = quantizer_upsample(&z_q, &codec, 1024);
+    println!("  After upsample: [1, {}, {}]", z_q.d1, z_q.d2);
+
+    // Step 8d: Decoder
+    println!("  8d: Decoder...");
+    let (w0, _, _, _) = codec.load_3d("decoder.model.0.conv.weight");
+    let b0 = codec.load_1d("decoder.model.0.conv.bias");
+    let mut dx = causal_conv1d(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1);
+
+    let block_configs: [(usize, usize, usize); 4] = [
+        (1536, 768, 8),
+        (768, 384, 8),
+        (384, 192, 4),
+        (192, 96, 2),
+    ];
+    for (i, (in_dim, out_dim_b, stride)) in block_configs.iter().enumerate() {
+        println!("    Block {} ({} -> {}, stride={})", i, in_dim, out_dim_b, stride);
+        dx = decoder_block(&dx, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride);
+    }
+
+    // Final Snake + Conv + Tanh
+    let alpha_final = codec.load_1d("decoder.model.5.alpha");
+    dx = snake_activation(&dx, &alpha_final);
+    let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
+    let bf = codec.load_1d("decoder.model.6.conv.bias");
+    dx = causal_conv1d(&dx, &wf, &bf, 1, 96, 7, 1, 1, 1);
+    dx = tanh_activation(&dx);
+
+    let audio: Vec<f32> = dx.data.clone();
+    println!("  Audio: {} samples ({:.1}s @ 44100 Hz)", audio.len(), audio.len() as f64 / 44100.0);
+
+    // ========== STEP 9: WRITE WAV ==========
+    println!("\nStep 9: Writing WAV...");
+    write_wav(&config.output, &audio, 44100);
+    println!("  Saved to {}", config.output.display());
+
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    println!("\n=== Generation complete in {:.1}s ===", total_ms / 1000.0);
+    println!("  {} tokens generated", tokens_generated);
+    println!("  {:.1}ms/token (slow AR)", if tokens_generated > 0 { gen_ms / tokens_generated as f64 } else { 0.0 });
+    println!("  {} audio samples ({:.1}s)", audio.len(), audio.len() as f64 / 44100.0);
+}
+
+// =====================================================================
+// main
+// =====================================================================
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut export_dir = PathBuf::from("../export/");
+    let mut mode = String::from("t1");
+    let mut text = String::from("Hello, my name is VEGA.");
+    let mut output = PathBuf::from("output.wav");
+    let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
+    let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
+    let mut max_tokens: usize = 200;
+    let mut temperature: f32 = 0.7;
+    let mut top_k: usize = 256;
+    let mut top_p: f32 = 0.8;
+    let mut seed: u64 = 42;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--export-dir" => {
+                i += 1;
+                export_dir = PathBuf::from(&args[i]);
+            }
+            "--mode" => {
+                i += 1;
+                mode = args[i].clone();
+            }
+            "--text" => {
+                i += 1;
+                text = args[i].clone();
+            }
+            "--output" => {
+                i += 1;
+                output = PathBuf::from(&args[i]);
+            }
+            "--reference-codes" => {
+                i += 1;
+                reference_codes = PathBuf::from(&args[i]);
+            }
+            "--checkpoint-dir" => {
+                i += 1;
+                checkpoint_dir = PathBuf::from(&args[i]);
+            }
+            "--max-tokens" => {
+                i += 1;
+                max_tokens = args[i].parse().expect("bad --max-tokens");
+            }
+            "--temperature" => {
+                i += 1;
+                temperature = args[i].parse().expect("bad --temperature");
+            }
+            "--top-k" => {
+                i += 1;
+                top_k = args[i].parse().expect("bad --top-k");
+            }
+            "--top-p" => {
+                i += 1;
+                top_p = args[i].parse().expect("bad --top-p");
+            }
+            "--seed" => {
+                i += 1;
+                seed = args[i].parse().expect("bad --seed");
+            }
+            _ => {
+                eprintln!("Unknown arg: {}", args[i]);
+                eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|generate]");
+                eprintln!("       [--text TEXT] [--output FILE] [--reference-codes FILE]");
+                eprintln!("       [--checkpoint-dir DIR] [--max-tokens N] [--temperature F]");
+                eprintln!("       [--top-k N] [--top-p F] [--seed N]");
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    println!("Export dir: {}", export_dir.display());
+    println!("Mode: {}", mode);
+    println!();
+
+    match mode.as_str() {
+        "t1" => run_t1(&export_dir),
+        "t2" => run_t2(&export_dir),
+        "t3" => run_t3(&export_dir),
+        "t4" => run_t4(&export_dir),
+        "t5" => run_t5(&export_dir),
+        "t6" => run_t6(&export_dir),
+        "generate" => {
+            let config = GenerateConfig {
+                export_dir,
+                checkpoint_dir,
+                text,
+                output,
+                reference_codes_path: reference_codes,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+            };
+            run_generate(&config);
+        }
+        _ => {
+            eprintln!("Unknown mode '{}'. Use t1, t2, t3, t4, t5, t6, or generate.", mode);
+            std::process::exit(1);
+        }
+    }
+}

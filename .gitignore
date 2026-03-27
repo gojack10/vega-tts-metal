@@ -112,3 +112,17 @@ ffprobe.exe
 # ----------
 /*.test.sh
 asr-label*
+
+# Rust Engine
+# -----------
+verify-weights/target/
+verify-weights/output.wav
+
+# Exported Weight Files
+# ---------------------
+export/*.bin
+export/*.npy
+export/t2/
+export/t3/
+export/t5/
+export/t6/
