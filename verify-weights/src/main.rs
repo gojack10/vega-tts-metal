@@ -3005,35 +3005,170 @@ fn conv_transpose1d(
 
     let mut output = Tensor3D::zeros(batch, out_ch, out_len);
 
-    // Initialize with bias
-    if !bias.is_empty() {
-        for b in 0..batch {
-            for oc in 0..out_ch {
-                for ot in 0..out_len {
-                    output.set(b, oc, ot, bias[oc]);
+    for b in 0..batch {
+        if groups == 1 {
+            // Optimized path: GEMM + col2im
+            // Weight layout: [in_ch, out_ch * kernel_size] row-major
+            // GEMM: gemm_out = weight^T @ input_batch
+            //   weight^T: [out_ch * kernel_size, in_ch]
+            //   input_batch: [in_ch, in_len]
+            //   gemm_out: [out_ch * kernel_size, in_len]
+            let gemm_m = out_ch * kernel_size;
+            let gemm_n = in_len;
+            let gemm_k = in_ch;
+
+            let input_offset = b * in_ch * in_len;
+            let mut gemm_out = vec![0.0f32; gemm_m * gemm_n];
+
+            unsafe {
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_TRANS,       // weight: [in_ch, out_ch*ks] stored, transposed to [out_ch*ks, in_ch]
+                    CBLAS_NO_TRANS,    // input_batch: [in_ch, in_len]
+                    gemm_m as i32,    // M = out_ch * kernel_size
+                    gemm_n as i32,    // N = in_len
+                    gemm_k as i32,    // K = in_ch
+                    1.0,
+                    weight.as_ptr(),
+                    gemm_m as i32,    // lda = out_ch * kernel_size (row stride of weight before transpose)
+                    input.data[input_offset..].as_ptr(),
+                    in_len as i32,    // ldb = in_len
+                    0.0,
+                    gemm_out.as_mut_ptr(),
+                    gemm_n as i32,    // ldc = in_len
+                );
+            }
+
+            // col2im: scatter gemm_out into output
+            // gemm_out is [out_ch * kernel_size, in_len], viewed as [out_ch, kernel_size, in_len]
+            // For each (oc, k, it): output[b, oc, it*stride + k*dilation] += gemm_out[oc*ks+k, it]
+            let out_b_offset = b * out_ch * out_len;
+
+            if dilation == 1 {
+                // Fast path for dilation=1 (all current call sites)
+                for oc in 0..out_ch {
+                    let out_ch_offset = out_b_offset + oc * out_len;
+                    let gemm_oc_offset = oc * kernel_size * in_len;
+                    for k in 0..kernel_size {
+                        let gemm_row_offset = gemm_oc_offset + k * in_len;
+                        for it in 0..in_len {
+                            let ot = it * stride + k;
+                            output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                        }
+                    }
+                }
+            } else {
+                for oc in 0..out_ch {
+                    let out_ch_offset = out_b_offset + oc * out_len;
+                    let gemm_oc_offset = oc * kernel_size * in_len;
+                    for k in 0..kernel_size {
+                        let gemm_row_offset = gemm_oc_offset + k * in_len;
+                        for it in 0..in_len {
+                            let ot = it * stride + k * dilation;
+                            output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    // Transposed convolution: scatter input into output
-    for b in 0..batch {
-        for g in 0..groups {
-            for ic in 0..in_ch_per_group {
-                let global_ic = g * in_ch_per_group + ic;
+            // Add bias
+            if !bias.is_empty() {
+                for oc in 0..out_ch {
+                    let bias_val = bias[oc];
+                    let out_ch_offset = out_b_offset + oc * out_len;
+                    for ot in 0..out_len {
+                        output.data[out_ch_offset + ot] += bias_val;
+                    }
+                }
+            }
+        } else if in_ch_per_group == 1 && out_ch_per_group == 1 {
+            // Depthwise transpose conv (groups=channels): each channel independent
+            let input_offset = b * in_ch * in_len;
+            let out_b_offset = b * out_ch * out_len;
+            for g in 0..groups {
+                let ic = g;
+                let oc = g;
+                let bias_val = if bias.is_empty() { 0.0 } else { bias[oc] };
+                let w_offset = ic * kernel_size; // weight: [in_ch, 1, kernel_size]
+                let in_ch_offset = input_offset + ic * in_len;
+                let out_ch_offset = out_b_offset + oc * out_len;
+
+                // Initialize bias
+                for ot in 0..out_len {
+                    output.data[out_ch_offset + ot] = bias_val;
+                }
+
+                // Scatter
                 for it in 0..in_len {
-                    let x_val = input.get(b, global_ic, it);
+                    let x_val = input.data[in_ch_offset + it];
                     if x_val == 0.0 {
                         continue;
                     }
+                    for k in 0..kernel_size {
+                        let ot = it * stride + k * dilation;
+                        output.data[out_ch_offset + ot] += x_val * weight[w_offset + k];
+                    }
+                }
+            }
+        } else {
+            // General grouped transpose conv: one GEMM per group
+            for g in 0..groups {
+                let gemm_m = out_ch_per_group * kernel_size;
+                let gemm_n = in_len;
+                let gemm_k = in_ch_per_group;
+
+                // Weight for this group: rows [g*in_ch_per_group .. (g+1)*in_ch_per_group]
+                // Weight layout: [in_ch, out_ch_per_group, kernel_size]
+                // For group g: weight slice starts at g * in_ch_per_group * out_ch_per_group * kernel_size
+                let w_group_offset = g * in_ch_per_group * out_ch_per_group * kernel_size;
+
+                // Input for this group: channels [g*in_ch_per_group .. (g+1)*in_ch_per_group]
+                let input_group_offset = b * in_ch * in_len + g * in_ch_per_group * in_len;
+
+                let mut gemm_out = vec![0.0f32; gemm_m * gemm_n];
+
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_TRANS,
+                        CBLAS_NO_TRANS,
+                        gemm_m as i32,
+                        gemm_n as i32,
+                        gemm_k as i32,
+                        1.0,
+                        weight[w_group_offset..].as_ptr(),
+                        gemm_m as i32,
+                        input.data[input_group_offset..].as_ptr(),
+                        in_len as i32,
+                        0.0,
+                        gemm_out.as_mut_ptr(),
+                        gemm_n as i32,
+                    );
+                }
+
+                // col2im scatter for this group
+                let out_b_offset = b * out_ch * out_len;
+                for oc in 0..out_ch_per_group {
+                    let global_oc = g * out_ch_per_group + oc;
+                    let out_ch_offset = out_b_offset + global_oc * out_len;
+                    let gemm_oc_offset = oc * kernel_size * in_len;
+                    for k in 0..kernel_size {
+                        let gemm_row_offset = gemm_oc_offset + k * in_len;
+                        for it in 0..in_len {
+                            let ot = it * stride + k * dilation;
+                            output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                        }
+                    }
+                }
+
+                // Add bias for this group
+                if !bias.is_empty() {
                     for oc in 0..out_ch_per_group {
                         let global_oc = g * out_ch_per_group + oc;
-                        for k in 0..kernel_size {
-                            let ot = it * stride + k * dilation;
-                            let w_idx =
-                                global_ic * out_ch_per_group * kernel_size + oc * kernel_size + k;
-                            let cur = output.get(b, global_oc, ot);
-                            output.set(b, global_oc, ot, cur + x_val * weight[w_idx]);
+                        let bias_val = bias[global_oc];
+                        let out_ch_offset = out_b_offset + global_oc * out_len;
+                        for ot in 0..out_len {
+                            output.data[out_ch_offset + ot] += bias_val;
                         }
                     }
                 }
