@@ -12,6 +12,39 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::Instant;
 
+// --- Apple Accelerate BLAS FFI ---
+
+#[allow(non_camel_case_types)]
+type CBLAS_ORDER = i32;
+#[allow(non_camel_case_types)]
+type CBLAS_TRANSPOSE = i32;
+
+#[allow(dead_code)]
+const CBLAS_ROW_MAJOR: CBLAS_ORDER = 101;
+#[allow(dead_code)]
+const CBLAS_NO_TRANS: CBLAS_TRANSPOSE = 111;
+#[allow(dead_code)]
+const CBLAS_TRANS: CBLAS_TRANSPOSE = 112;
+
+extern "C" {
+    fn cblas_sgemm(
+        order: CBLAS_ORDER,
+        transa: CBLAS_TRANSPOSE,
+        transb: CBLAS_TRANSPOSE,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
 // --- Manifest types ---
 
 #[derive(Deserialize, Debug)]
@@ -2713,6 +2746,9 @@ fn snake_activation(x: &Tensor3D, alpha: &[f32]) -> Tensor3D {
 /// weight: [out_ch, in_ch_per_group, kernel_size] stored flat
 /// bias: [out_ch] or empty
 /// groups: number of groups (1 for normal, in_ch for depthwise)
+///
+/// Uses im2col + Apple Accelerate cblas_sgemm for groups=1 (standard conv),
+/// and optimized loops for depthwise conv (groups=channels).
 fn conv1d(
     input: &Tensor3D,
     weight: &[f32],
@@ -2747,22 +2783,192 @@ fn conv1d(
     let out_ch_per_group = out_ch / groups;
 
     for b in 0..batch {
-        for g in 0..groups {
-            for oc in 0..out_ch_per_group {
-                let global_oc = g * out_ch_per_group + oc;
-                let bias_val = if bias.is_empty() { 0.0 } else { bias[global_oc] };
+        if groups == 1 && kernel_size == 1 {
+            // Pointwise conv (kernel_size=1): direct GEMM, no im2col needed.
+            // input[b]: [in_ch, in_len], weight: [out_ch, in_ch]
+            // output[b]: [out_ch, out_len] = weight @ input[b]
+            // weight is [out_ch, in_ch] row-major (kernel_size=1, so stride in weight = in_ch)
+            // input[b] is [in_ch, in_len] row-major
+            // We want output[out_ch, out_len] = weight[out_ch, in_ch] * input_b[in_ch, out_len]
+            let input_offset = b * in_ch * in_len;
+            let output_offset = b * out_ch * out_len;
+            unsafe {
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,  // weight: [out_ch, in_ch]
+                    CBLAS_NO_TRANS,  // input_b: [in_ch, out_len]
+                    out_ch as i32,   // M = out_ch
+                    out_len as i32,  // N = out_len
+                    in_ch as i32,    // K = in_ch
+                    1.0,
+                    weight.as_ptr(),
+                    in_ch as i32,    // lda = in_ch
+                    input.data[input_offset..].as_ptr(),
+                    in_len as i32,   // ldb = in_len (stride of input row = full length, but stride=1 so out_len=in_len)
+                    0.0,
+                    output.data[output_offset..].as_mut_ptr(),
+                    out_len as i32,  // ldc = out_len
+                );
+            }
+            // Add bias
+            if !bias.is_empty() {
+                for oc in 0..out_ch {
+                    let bias_val = bias[oc];
+                    let row_start = output_offset + oc * out_len;
+                    for ot in 0..out_len {
+                        output.data[row_start + ot] += bias_val;
+                    }
+                }
+            }
+        } else if groups == 1 {
+            // Standard conv (groups=1, kernel_size > 1): im2col + GEMM
+            // Build im2col matrix: [out_len, in_ch_per_group * kernel_size]
+            let col_k = in_ch_per_group * kernel_size;
+            let mut col = vec![0.0f32; out_len * col_k];
+
+            let input_offset = b * in_ch * in_len;
+            for ot in 0..out_len {
+                let row_offset = ot * col_k;
+                for ic in 0..in_ch_per_group {
+                    let input_ch_offset = input_offset + ic * in_len;
+                    let col_ic_offset = row_offset + ic * kernel_size;
+                    for k in 0..kernel_size {
+                        let it = ot * stride + k * dilation;
+                        col[col_ic_offset + k] = input.data[input_ch_offset + it];
+                    }
+                }
+            }
+
+            // GEMM: output_gemm[out_len, out_ch] = col[out_len, col_k] * weight^T[col_k, out_ch]
+            // weight is [out_ch, col_k] row-major, so weight^T is accessed via CblasTrans.
+            let mut gemm_out = vec![0.0f32; out_len * out_ch];
+            unsafe {
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,   // col: [out_len, col_k]
+                    CBLAS_TRANS,      // weight^T: we pass weight [out_ch, col_k] with Trans
+                    out_len as i32,   // M = out_len
+                    out_ch as i32,    // N = out_ch
+                    col_k as i32,     // K = col_k
+                    1.0,
+                    col.as_ptr(),
+                    col_k as i32,     // lda = col_k
+                    weight.as_ptr(),
+                    col_k as i32,     // ldb = col_k (row stride of weight)
+                    0.0,
+                    gemm_out.as_mut_ptr(),
+                    out_ch as i32,    // ldc = out_ch
+                );
+            }
+
+            // Transpose gemm_out[out_len, out_ch] -> output[b, out_ch, out_len] and add bias
+            let out_b_offset = b * out_ch * out_len;
+            if !bias.is_empty() {
                 for ot in 0..out_len {
-                    let mut sum = bias_val;
-                    for ic in 0..in_ch_per_group {
-                        let global_ic = g * in_ch_per_group + ic;
+                    let gemm_row = ot * out_ch;
+                    for oc in 0..out_ch {
+                        output.data[out_b_offset + oc * out_len + ot] =
+                            gemm_out[gemm_row + oc] + bias[oc];
+                    }
+                }
+            } else {
+                for ot in 0..out_len {
+                    let gemm_row = ot * out_ch;
+                    for oc in 0..out_ch {
+                        output.data[out_b_offset + oc * out_len + ot] = gemm_out[gemm_row + oc];
+                    }
+                }
+            }
+        } else if in_ch_per_group == 1 {
+            // Depthwise conv (groups=channels, in_ch_per_group=1):
+            // Each output channel is independent — dot product of kernel with input patch.
+            let input_offset = b * in_ch * in_len;
+            let out_b_offset = b * out_ch * out_len;
+            for g in 0..groups {
+                let oc = g; // out_ch_per_group == 1 for depthwise
+                let bias_val = if bias.is_empty() { 0.0 } else { bias[oc] };
+                let w_offset = oc * kernel_size; // weight: [out_ch, 1, kernel_size]
+                let in_ch_offset = input_offset + g * in_len;
+                let out_ch_offset = out_b_offset + oc * out_len;
+
+                if dilation == 1 {
+                    // Contiguous kernel — can use tight loop
+                    for ot in 0..out_len {
+                        let it_start = ot * stride;
+                        let mut sum = bias_val;
+                        for k in 0..kernel_size {
+                            sum += input.data[in_ch_offset + it_start + k]
+                                * weight[w_offset + k];
+                        }
+                        output.data[out_ch_offset + ot] = sum;
+                    }
+                } else {
+                    for ot in 0..out_len {
+                        let mut sum = bias_val;
                         for k in 0..kernel_size {
                             let it = ot * stride + k * dilation;
-                            let w_idx =
-                                global_oc * in_ch_per_group * kernel_size + ic * kernel_size + k;
-                            sum += input.get(b, global_ic, it) * weight[w_idx];
+                            sum += input.data[in_ch_offset + it] * weight[w_offset + k];
+                        }
+                        output.data[out_ch_offset + ot] = sum;
+                    }
+                }
+            }
+        } else {
+            // General grouped conv (1 < groups < channels): one GEMM per group
+            let col_k = in_ch_per_group * kernel_size;
+
+            for g in 0..groups {
+                // Build im2col for this group
+                let mut col = vec![0.0f32; out_len * col_k];
+                let input_offset = b * in_ch * in_len;
+
+                for ot in 0..out_len {
+                    let row_offset = ot * col_k;
+                    for ic in 0..in_ch_per_group {
+                        let global_ic = g * in_ch_per_group + ic;
+                        let input_ch_offset = input_offset + global_ic * in_len;
+                        let col_ic_offset = row_offset + ic * kernel_size;
+                        for k in 0..kernel_size {
+                            let it = ot * stride + k * dilation;
+                            col[col_ic_offset + k] = input.data[input_ch_offset + it];
                         }
                     }
-                    output.set(b, global_oc, ot, sum);
+                }
+
+                // Weight for this group: rows [g*out_ch_per_group .. (g+1)*out_ch_per_group]
+                // Each row has col_k elements.
+                let w_group_offset = g * out_ch_per_group * col_k;
+
+                let mut gemm_out = vec![0.0f32; out_len * out_ch_per_group];
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        out_len as i32,
+                        out_ch_per_group as i32,
+                        col_k as i32,
+                        1.0,
+                        col.as_ptr(),
+                        col_k as i32,
+                        weight[w_group_offset..].as_ptr(),
+                        col_k as i32,
+                        0.0,
+                        gemm_out.as_mut_ptr(),
+                        out_ch_per_group as i32,
+                    );
+                }
+
+                // Transpose and add bias
+                let out_b_offset = b * out_ch * out_len;
+                for ot in 0..out_len {
+                    let gemm_row = ot * out_ch_per_group;
+                    for oc in 0..out_ch_per_group {
+                        let global_oc = g * out_ch_per_group + oc;
+                        let bias_val = if bias.is_empty() { 0.0 } else { bias[global_oc] };
+                        output.data[out_b_offset + global_oc * out_len + ot] =
+                            gemm_out[gemm_row + oc] + bias_val;
+                    }
                 }
             }
         }
@@ -3340,16 +3546,40 @@ fn codebook_lookup(indices: &[i64], codebook: &[f32], codebook_size: usize, code
 /// weight: [out_dim, codebook_dim, 1], bias: [out_dim]
 /// Returns: [1, out_dim, T]
 fn out_proj_conv1d(input: &Tensor3D, weight: &[f32], bias: &[f32], out_dim: usize, in_dim: usize) -> Tensor3D {
-    // Conv1d with kernel_size=1 is just a matrix multiply per timestep
+    // Conv1d with kernel_size=1 is just a matrix multiply: out = weight @ input
+    // weight: [out_dim, in_dim] row-major
+    // input[0]: [in_dim, t_len] row-major
+    // output[0]: [out_dim, t_len] row-major
     let t_len = input.d2;
     let mut out = Tensor3D::zeros(1, out_dim, t_len);
-    for t in 0..t_len {
+
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,  // weight: [out_dim, in_dim]
+            CBLAS_NO_TRANS,  // input: [in_dim, t_len]
+            out_dim as i32,  // M
+            t_len as i32,    // N
+            in_dim as i32,   // K
+            1.0,
+            weight.as_ptr(),
+            in_dim as i32,   // lda
+            input.data.as_ptr(),
+            t_len as i32,    // ldb (input is [1, in_dim, t_len], so row stride = t_len)
+            0.0,
+            out.data.as_mut_ptr(),
+            t_len as i32,    // ldc
+        );
+    }
+
+    // Add bias
+    if !bias.is_empty() {
         for o in 0..out_dim {
-            let mut sum = if bias.is_empty() { 0.0 } else { bias[o] };
-            for i in 0..in_dim {
-                sum += input.get(0, i, t) * weight[o * in_dim + i]; // weight is [out, in, 1], k=1
+            let bias_val = bias[o];
+            let row_start = o * t_len;
+            for t in 0..t_len {
+                out.data[row_start + t] += bias_val;
             }
-            out.set(0, o, t, sum);
         }
     }
     out
