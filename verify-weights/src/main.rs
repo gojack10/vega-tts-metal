@@ -2787,17 +2787,25 @@ fn run_fast_layer_step_gpu(
     kv_cache: &mut GpuFastKvCache,
     pos: usize,
     scratch: &FastDecodeScratch,
+    layer_idx: usize,
+    decode_step: usize,
 ) -> Vec<f32> {
     let fast_qkv_size = FAST_N_HEAD * FAST_HEAD_DIM + 2 * FAST_N_LOCAL_HEADS * FAST_HEAD_DIM;
     let q_size = FAST_N_HEAD * FAST_HEAD_DIM;
     let kv_size = FAST_N_LOCAL_HEADS * FAST_HEAD_DIM;
 
+    let print_timing = decode_step == 0 && (layer_idx == 0 || layer_idx == N_FAST_LAYERS - 1);
+    let t0 = std::time::Instant::now();
+
     // Write input data directly into pre-allocated buffers
     SlowDecodeScratch::write_to_buf(&scratch.x_buf, x);
     SlowDecodeScratch::write_to_buf(&scratch.freqs_buf, freqs_cis_at_pos);
 
+    let t1 = std::time::Instant::now();
+
     // === GPU Sync #1: Fused pre-attention (RMSNorm + QKV + Q RoPE + K RoPE) ===
     let cmd = gpu.queue.new_command_buffer();
+    let t_encode_start = std::time::Instant::now();
 
     // Op 1: RMSNorm (x -> x_norm)
     gpu.encode_rms_norm(cmd, &scratch.x_buf, &gw.attn_norm_w, &scratch.x_norm_buf, 1, FAST_DIM as u32, NORM_EPS);
@@ -2899,11 +2907,31 @@ fn run_fast_layer_step_gpu(
     // Op 14: Final residual add (h + ffn_out -> output)
     gpu.encode_add(cmd, &scratch.h_buf, &scratch.ffn_out_buf, &scratch.output_buf, FAST_DIM as u32);
 
+    let t2 = std::time::Instant::now();
+
     // Single commit + wait for all 14 ops
     cmd.commit();
     cmd.wait_until_completed();
 
-    gpu.read_f32(&scratch.output_buf, FAST_DIM)
+    let t3 = std::time::Instant::now();
+
+    let result = gpu.read_f32(&scratch.output_buf, FAST_DIM);
+
+    let t4 = std::time::Instant::now();
+
+    if print_timing {
+        println!(
+            "  [fast layer {:2}] upload={:.3}ms encode={:.3}ms gpu_wait={:.3}ms readback={:.3}ms total={:.3}ms",
+            layer_idx,
+            t1.duration_since(t0).as_secs_f64() * 1000.0,
+            t2.duration_since(t_encode_start).as_secs_f64() * 1000.0,
+            t3.duration_since(t2).as_secs_f64() * 1000.0,
+            t4.duration_since(t3).as_secs_f64() * 1000.0,
+            t4.duration_since(t0).as_secs_f64() * 1000.0,
+        );
+    }
+
+    result
 }
 
 fn run_t5(export_dir: &PathBuf) {
@@ -3148,6 +3176,7 @@ fn run_t5(export_dir: &PathBuf) {
 
         h = run_fast_layer_step_gpu(
             &gpu, &h, &fast_gpu_layers[layer_idx], &freq_slice, &mut kv_caches[layer_idx], 0, &fast_scratch,
+            layer_idx, 0,
         );
     }
 
@@ -3196,6 +3225,7 @@ fn run_t5(export_dir: &PathBuf) {
                 &mut kv_caches[layer_idx],
                 codebook_idx,
                 &fast_scratch,
+                layer_idx, 0,
             );
         }
 
@@ -4055,13 +4085,29 @@ fn convnext_block(
     // normed is [batch*length, dim], pw1_w is [mlp_dim, dim]
     let bl = batch * length;
     let mut after_pw1 = vec![0.0f32; bl * mlp_dim];
+    // GEMM: after_pw1[bl, mlp_dim] = normed[bl, dim] × pw1_w[mlp_dim, dim]^T
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,   // A = normed: [bl, dim]
+            CBLAS_TRANS,      // B = pw1_w^T: [mlp_dim, dim] transposed
+            bl as i32,        // M = bl
+            mlp_dim as i32,   // N = mlp_dim
+            dim as i32,       // K = dim
+            1.0,
+            normed.as_ptr(),
+            dim as i32,       // lda = dim
+            pw1_w.as_ptr(),
+            dim as i32,       // ldb = dim (row stride of pw1_w before transpose)
+            0.0,
+            after_pw1.as_mut_ptr(),
+            mlp_dim as i32,   // ldc = mlp_dim
+        );
+    }
+    // Add bias + GELU (element-wise)
     for i in 0..bl {
         for o in 0..mlp_dim {
-            let mut sum = pw1_b[o];
-            for d in 0..dim {
-                sum += normed[i * dim + d] * pw1_w[o * dim + d];
-            }
-            after_pw1[i * mlp_dim + o] = gelu(sum);
+            after_pw1[i * mlp_dim + o] = gelu(after_pw1[i * mlp_dim + o] + pw1_b[o]);
         }
     }
 
@@ -4069,13 +4115,29 @@ fn convnext_block(
     let (pw2_w, _, _) = codec.load_2d(&format!("{}.pwconv2.weight", prefix));
     let pw2_b = codec.load_1d(&format!("{}.pwconv2.bias", prefix));
     let mut after_pw2 = vec![0.0f32; bl * dim];
+    // GEMM: after_pw2[bl, dim] = after_pw1[bl, mlp_dim] × pw2_w[dim, mlp_dim]^T
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,   // A = after_pw1: [bl, mlp_dim]
+            CBLAS_TRANS,      // B = pw2_w^T: [dim, mlp_dim] transposed
+            bl as i32,        // M = bl
+            dim as i32,       // N = dim
+            mlp_dim as i32,   // K = mlp_dim
+            1.0,
+            after_pw1.as_ptr(),
+            mlp_dim as i32,   // lda = mlp_dim
+            pw2_w.as_ptr(),
+            mlp_dim as i32,   // ldb = mlp_dim (row stride of pw2_w before transpose)
+            0.0,
+            after_pw2.as_mut_ptr(),
+            dim as i32,       // ldc = dim
+        );
+    }
+    // Add bias
     for i in 0..bl {
         for o in 0..dim {
-            let mut sum = pw2_b[o];
-            for d in 0..mlp_dim {
-                sum += after_pw1[i * mlp_dim + d] * pw2_w[o * mlp_dim + d];
-            }
-            after_pw2[i * dim + o] = sum;
+            after_pw2[i * dim + o] += pw2_b[o];
         }
     }
 
@@ -4806,26 +4868,58 @@ fn convnext_block_timed(
     let pw1_b = codec.load_1d(&format!("{}.pwconv1.bias", prefix));
     let bl = batch * length;
     let mut after_pw1 = vec![0.0f32; bl * mlp_dim];
+    // GEMM: after_pw1[bl, mlp_dim] = normed[bl, dim] × pw1_w[mlp_dim, dim]^T
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,   // A = normed: [bl, dim]
+            CBLAS_TRANS,      // B = pw1_w^T: [mlp_dim, dim] transposed
+            bl as i32,        // M = bl
+            mlp_dim as i32,   // N = mlp_dim
+            dim as i32,       // K = dim
+            1.0,
+            normed.as_ptr(),
+            dim as i32,       // lda = dim
+            pw1_w.as_ptr(),
+            dim as i32,       // ldb = dim (row stride of pw1_w before transpose)
+            0.0,
+            after_pw1.as_mut_ptr(),
+            mlp_dim as i32,   // ldc = mlp_dim
+        );
+    }
+    // Add bias + GELU (element-wise)
     for i in 0..bl {
         for o in 0..mlp_dim {
-            let mut sum = pw1_b[o];
-            for d in 0..dim {
-                sum += normed[i * dim + d] * pw1_w[o * dim + d];
-            }
-            after_pw1[i * mlp_dim + o] = gelu(sum);
+            after_pw1[i * mlp_dim + o] = gelu(after_pw1[i * mlp_dim + o] + pw1_b[o]);
         }
     }
 
     let (pw2_w, _, _) = codec.load_2d(&format!("{}.pwconv2.weight", prefix));
     let pw2_b = codec.load_1d(&format!("{}.pwconv2.bias", prefix));
     let mut after_pw2 = vec![0.0f32; bl * dim];
+    // GEMM: after_pw2[bl, dim] = after_pw1[bl, mlp_dim] × pw2_w[dim, mlp_dim]^T
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,   // A = after_pw1: [bl, mlp_dim]
+            CBLAS_TRANS,      // B = pw2_w^T: [dim, mlp_dim] transposed
+            bl as i32,        // M = bl
+            dim as i32,       // N = dim
+            mlp_dim as i32,   // K = mlp_dim
+            1.0,
+            after_pw1.as_ptr(),
+            mlp_dim as i32,   // lda = mlp_dim
+            pw2_w.as_ptr(),
+            mlp_dim as i32,   // ldb = mlp_dim (row stride of pw2_w before transpose)
+            0.0,
+            after_pw2.as_mut_ptr(),
+            dim as i32,       // ldc = dim
+        );
+    }
+    // Add bias
     for i in 0..bl {
         for o in 0..dim {
-            let mut sum = pw2_b[o];
-            for d in 0..mlp_dim {
-                sum += after_pw1[i * mlp_dim + d] * pw2_w[o * mlp_dim + d];
-            }
-            after_pw2[i * dim + o] = sum;
+            after_pw2[i * dim + o] += pw2_b[o];
         }
     }
 
@@ -5459,14 +5553,21 @@ fn run_slow_layer_step_gpu(
     freqs_cis_at_pos: &[f32], // [HEAD_DIM/2, 2]
     kv_cache: &mut GpuSlowKvCache,
     scratch: &SlowDecodeScratch,
+    layer_idx: usize,
+    decode_step: usize,
 ) -> Vec<f32> {
     let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM; // 4096
     let q_size = N_HEAD * HEAD_DIM;       // 2048
     let kv_size = N_LOCAL_HEADS * HEAD_DIM; // 1024
 
+    let print_timing = decode_step == 0 && (layer_idx == 0 || layer_idx == N_LAYERS - 1);
+    let t0 = std::time::Instant::now();
+
     // Write input data directly into pre-allocated buffers (no new buffer allocation)
     SlowDecodeScratch::write_to_buf(&scratch.x_buf, x);
     SlowDecodeScratch::write_to_buf(&scratch.freqs_buf, freqs_cis_at_pos);
+
+    let t1 = std::time::Instant::now();
 
     let pos = kv_cache.len;
     let kv_len = pos + 1; // after we scatter, there will be kv_len entries
@@ -5477,6 +5578,7 @@ fn run_slow_layer_step_gpu(
 
     // === SINGLE GPU Sync: All 15 ops in one command buffer ===
     let cmd = gpu.queue.new_command_buffer();
+    let t_encode_start = std::time::Instant::now();
 
     // Op 1: RMSNorm (x -> x_norm)
     gpu.encode_rms_norm(cmd, &scratch.x_buf, &gw.attn_norm_w, &scratch.x_norm_buf, 1, DIM as u32, NORM_EPS);
@@ -5611,12 +5713,32 @@ fn run_slow_layer_step_gpu(
     // Op 16: Final residual add (h + ffn_out -> output)
     gpu.encode_add(cmd, &scratch.h_buf, &scratch.ffn_out_buf, &scratch.output_buf, DIM as u32);
 
+    let t2 = std::time::Instant::now();
+
     // Single commit + wait for all 16 ops
     cmd.commit();
     cmd.wait_until_completed();
 
+    let t3 = std::time::Instant::now();
+
     // Read back final output
-    gpu.read_f32(&scratch.output_buf, DIM)
+    let result = gpu.read_f32(&scratch.output_buf, DIM);
+
+    let t4 = std::time::Instant::now();
+
+    if print_timing {
+        println!(
+            "  [slow layer {:2}] upload={:.3}ms encode={:.3}ms gpu_wait={:.3}ms readback={:.3}ms total={:.3}ms",
+            layer_idx,
+            t1.duration_since(t0).as_secs_f64() * 1000.0,
+            t2.duration_since(t_encode_start).as_secs_f64() * 1000.0,
+            t3.duration_since(t2).as_secs_f64() * 1000.0,
+            t4.duration_since(t3).as_secs_f64() * 1000.0,
+            t4.duration_since(t0).as_secs_f64() * 1000.0,
+        );
+    }
+
+    result
 }
 
 /// Run one slow transformer layer for MULTIPLE tokens during prefill.
@@ -6257,6 +6379,7 @@ fn run_generate(config: &GenerateConfig) {
                 &mut fast_kv_caches[layer_idx],
                 0,
                 &fast_scratch,
+                layer_idx, step,
             );
         }
 
@@ -6285,6 +6408,7 @@ fn run_generate(config: &GenerateConfig) {
                     &mut fast_kv_caches[layer_idx],
                     codebook_idx,
                     &fast_scratch,
+                    layer_idx, step,
                 );
             }
 
@@ -6368,6 +6492,8 @@ fn run_generate(config: &GenerateConfig) {
                 &freqs_at_pos,
                 &mut slow_kv_caches[layer_idx],
                 &slow_scratch,
+                layer_idx,
+                step,
             );
         }
 
