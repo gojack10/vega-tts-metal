@@ -142,6 +142,15 @@ fn read_bf16_tensor(path: &PathBuf, data_offset: u64, num_elements: usize) -> Ve
         .collect()
 }
 
+/// Convert raw bf16 bytes (2 bytes per element, little-endian) to f32 Vec.
+/// Used for creating f32 weight copies for cblas_sgemm during prefill.
+fn bf16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+        .collect()
+}
+
 /// Read raw bf16 bytes from model.bin at the given byte offset.
 /// Returns the raw bytes (2 bytes per element) without converting to f32.
 /// This is used for uploading weights directly to Metal GPU buffers.
@@ -1987,6 +1996,12 @@ struct GpuLayerWeights {
     ffn_norm_w: metal::Buffer,  // [1024] f32
     q_norm_w: Vec<f32>,         // [128] - kept on CPU for per-head norm
     k_norm_w: Vec<f32>,         // [128] - kept on CPU for per-head norm
+    // f32 copies of weight matrices for cblas_sgemm during prefill
+    wqkv_f32: Vec<f32>,        // [4096, 1024] f32
+    wo_f32: Vec<f32>,          // [1024, 2048] f32
+    w1_f32: Vec<f32>,          // [3072, 1024] f32
+    w3_f32: Vec<f32>,          // [3072, 1024] f32
+    w2_f32: Vec<f32>,          // [1024, 3072] f32
 }
 
 /// Run a single transformer layer using GPU matvec + GPU RMSNorm + GPU SiLU
@@ -2287,6 +2302,11 @@ fn run_t4(export_dir: &PathBuf) {
             ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
             q_norm_w: q_norm_w.to_vec(),
             k_norm_w: k_norm_w.to_vec(),
+            wqkv_f32: bf16_bytes_to_f32_vec(&wqkv_bytes),
+            wo_f32: bf16_bytes_to_f32_vec(&wo_bytes),
+            w1_f32: bf16_bytes_to_f32_vec(&w1_bytes),
+            w3_f32: bf16_bytes_to_f32_vec(&w3_bytes),
+            w2_f32: bf16_bytes_to_f32_vec(&w2_bytes),
         });
 
         if layer_idx % 7 == 0 || layer_idx == N_LAYERS - 1 {
@@ -2711,6 +2731,11 @@ fn run_t5(export_dir: &PathBuf) {
             ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
             q_norm_w: q_norm_w.to_vec(),
             k_norm_w: k_norm_w.to_vec(),
+            wqkv_f32: bf16_bytes_to_f32_vec(&wqkv_bytes),
+            wo_f32: bf16_bytes_to_f32_vec(&wo_bytes),
+            w1_f32: bf16_bytes_to_f32_vec(&w1_bytes),
+            w3_f32: bf16_bytes_to_f32_vec(&w3_bytes),
+            w2_f32: bf16_bytes_to_f32_vec(&w2_bytes),
         });
     }
     println!(
@@ -5120,7 +5145,8 @@ fn run_slow_layer_step_gpu(
 }
 
 /// Run one slow transformer layer for MULTIPLE tokens during prefill.
-/// Uses run_layer_gpu but also populates the KV cache.
+/// Uses GPU for RMSNorm/RoPE/SiLU*mul and Accelerate cblas_sgemm for batched GEMM.
+/// This replaces per-row matvec loops (244 GPU dispatches per matrix) with single GEMM calls.
 fn prefill_slow_layer_gpu(
     gpu: &GpuContext,
     x: &Array2<f32>,
@@ -5131,7 +5157,7 @@ fn prefill_slow_layer_gpu(
 ) -> Array2<f32> {
     let seq_len = x.nrows();
 
-    // Run the full layer (same as run_layer_gpu)
+    // 1. RMSNorm before attention (GPU, already batched)
     let x_flat = x.as_slice().unwrap();
     let x_buf = gpu.upload_f32(x_flat);
     let norm_out_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
@@ -5143,23 +5169,32 @@ fn prefill_slow_layer_gpu(
         DIM as u32,
         NORM_EPS,
     );
-
     let x_norm_data = gpu.read_f32(&norm_out_buf, seq_len * DIM);
-    let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM;
 
+    // 2. QKV projection via cblas_sgemm (replaces 244 per-row matvec dispatches)
+    // qkv[seq_len, qkv_out_size] = x_norm[seq_len, DIM] × wqkv[qkv_out_size, DIM]^T
+    let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM;
     let mut qkv_flat = vec![0.0f32; seq_len * qkv_out_size];
-    for s in 0..seq_len {
-        let row_start = s * DIM;
-        let row_end = row_start + DIM;
-        let row_result = gpu.matvec_f32(
-            &gw.wqkv,
-            &x_norm_data[row_start..row_end],
-            qkv_out_size,
-            DIM,
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,       // M
+            qkv_out_size as i32,  // N
+            DIM as i32,           // K
+            1.0,                  // alpha
+            x_norm_data.as_ptr(), // A = x_norm [seq_len, DIM]
+            DIM as i32,           // lda
+            gw.wqkv_f32.as_ptr(),// B = wqkv [qkv_out_size, DIM]
+            DIM as i32,           // ldb
+            0.0,                  // beta
+            qkv_flat.as_mut_ptr(),// C = qkv [seq_len, qkv_out_size]
+            qkv_out_size as i32,  // ldc
         );
-        qkv_flat[s * qkv_out_size..(s + 1) * qkv_out_size].copy_from_slice(&row_result);
     }
 
+    // 3. Reshape QKV into separate Q, K, V arrays
     let q_size = N_HEAD * HEAD_DIM;
     let kv_size = N_LOCAL_HEADS * HEAD_DIM;
 
@@ -5182,10 +5217,11 @@ fn prefill_slow_layer_gpu(
         }
     }
 
+    // 4. QK norm (CPU, per-head)
     let q_normed = per_head_rms_norm(&q_3d, &Array1::from(gw.q_norm_w.clone()), NORM_EPS);
     let k_normed = per_head_rms_norm(&k_3d, &Array1::from(gw.k_norm_w.clone()), NORM_EPS);
 
-    // RoPE (GPU)
+    // 5. RoPE (GPU, already batched)
     let q_flat_vec: Vec<f32> = q_normed.iter().cloned().collect();
     let k_flat_vec: Vec<f32> = k_normed.iter().cloned().collect();
 
@@ -5200,49 +5236,91 @@ fn prefill_slow_layer_gpu(
     let q_rope_data = gpu.read_f32(&q_rope_buf, seq_len * N_HEAD * HEAD_DIM);
     let k_rope_data = gpu.read_f32(&k_rope_buf, seq_len * N_LOCAL_HEADS * HEAD_DIM);
 
-    // Store K, V into cache (K is after RoPE, V is raw)
+    // 6. Store K, V into cache
     let v_flat_vec: Vec<f32> = v_3d.iter().cloned().collect();
     kv_cache.append(&k_rope_data, &v_flat_vec, seq_len);
 
-    // GQA causal attention
+    // 7. GQA causal attention (CPU)
     let q_rope = Array3::from_shape_vec((seq_len, N_HEAD, HEAD_DIM), q_rope_data).expect("reshape q_rope");
     let k_rope = Array3::from_shape_vec((seq_len, N_LOCAL_HEADS, HEAD_DIM), k_rope_data).expect("reshape k_rope");
 
     let attn_out = gqa_causal_attention(&q_rope, &k_rope, &v_3d, N_HEAD, N_LOCAL_HEADS, HEAD_DIM);
 
-    // Output projection + residual
+    // 8. Output projection via cblas_sgemm (replaces 244 per-row matvec dispatches)
+    // proj[seq_len, DIM] = attn_out[seq_len, N_HEAD*HEAD_DIM] × wo[DIM, N_HEAD*HEAD_DIM]^T
     let attn_flat = attn_out.as_slice().unwrap();
     let attn_cols = N_HEAD * HEAD_DIM;
-    let mut proj = Array2::<f32>::zeros((seq_len, DIM));
-    for s in 0..seq_len {
-        let row_start = s * attn_cols;
-        let row_end = row_start + attn_cols;
-        let row_result = gpu.matvec_f32(&gw.wo, &attn_flat[row_start..row_end], DIM, attn_cols);
-        for j in 0..DIM {
-            proj[[s, j]] = row_result[j];
-        }
+    let mut proj_flat = vec![0.0f32; seq_len * DIM];
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,       // M
+            DIM as i32,           // N
+            attn_cols as i32,     // K
+            1.0,                  // alpha
+            attn_flat.as_ptr(),   // A = attn [seq_len, attn_cols]
+            attn_cols as i32,     // lda
+            gw.wo_f32.as_ptr(),   // B = wo [DIM, attn_cols]
+            attn_cols as i32,     // ldb
+            0.0,                  // beta
+            proj_flat.as_mut_ptr(), // C = proj [seq_len, DIM]
+            DIM as i32,           // ldc
+        );
     }
+    let proj = Array2::from_shape_vec((seq_len, DIM), proj_flat).expect("reshape proj");
 
     let h = x + &proj;
 
-    // FFN
+    // 9. FFN RMSNorm (GPU, already batched)
     let h_flat = h.as_slice().unwrap();
     let h_buf = gpu.upload_f32(h_flat);
     let h_norm_buf = gpu.alloc_buffer((seq_len * DIM * 4) as u64);
     gpu.gpu_rms_norm(&h_buf, &gw.ffn_norm_w, &h_norm_buf, seq_len as u32, DIM as u32, NORM_EPS);
     let h_norm_data = gpu.read_f32(&h_norm_buf, seq_len * DIM);
 
+    // 10. Gate + Up projections via cblas_sgemm (replaces 2 × 244 per-row matvec dispatches)
+    // gate[seq_len, INTERMEDIATE_SIZE] = h_norm[seq_len, DIM] × w1[INTERMEDIATE_SIZE, DIM]^T
+    // up[seq_len, INTERMEDIATE_SIZE] = h_norm[seq_len, DIM] × w3[INTERMEDIATE_SIZE, DIM]^T
     let mut gate_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
     let mut up_flat = vec![0.0f32; seq_len * INTERMEDIATE_SIZE];
-    for s in 0..seq_len {
-        let row_start = s * DIM;
-        let row_end = row_start + DIM;
-        let gate_row = gpu.matvec_f32(&gw.w1, &h_norm_data[row_start..row_end], INTERMEDIATE_SIZE, DIM);
-        let up_row = gpu.matvec_f32(&gw.w3, &h_norm_data[row_start..row_end], INTERMEDIATE_SIZE, DIM);
-        gate_flat[s * INTERMEDIATE_SIZE..(s + 1) * INTERMEDIATE_SIZE].copy_from_slice(&gate_row);
-        up_flat[s * INTERMEDIATE_SIZE..(s + 1) * INTERMEDIATE_SIZE].copy_from_slice(&up_row);
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,          // M
+            INTERMEDIATE_SIZE as i32,// N
+            DIM as i32,              // K
+            1.0,                     // alpha
+            h_norm_data.as_ptr(),    // A = h_norm [seq_len, DIM]
+            DIM as i32,              // lda
+            gw.w1_f32.as_ptr(),      // B = w1 [INTERMEDIATE_SIZE, DIM]
+            DIM as i32,              // ldb
+            0.0,                     // beta
+            gate_flat.as_mut_ptr(),  // C = gate [seq_len, INTERMEDIATE_SIZE]
+            INTERMEDIATE_SIZE as i32,// ldc
+        );
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,          // M
+            INTERMEDIATE_SIZE as i32,// N
+            DIM as i32,              // K
+            1.0,                     // alpha
+            h_norm_data.as_ptr(),    // A = h_norm [seq_len, DIM]
+            DIM as i32,              // lda
+            gw.w3_f32.as_ptr(),      // B = w3 [INTERMEDIATE_SIZE, DIM]
+            DIM as i32,              // ldb
+            0.0,                     // beta
+            up_flat.as_mut_ptr(),    // C = up [seq_len, INTERMEDIATE_SIZE]
+            INTERMEDIATE_SIZE as i32,// ldc
+        );
     }
 
+    // 11. SiLU*mul (GPU, already batched)
     let total_intermediate = (seq_len * INTERMEDIATE_SIZE) as u32;
     let gate_buf = gpu.upload_f32(&gate_flat);
     let up_buf = gpu.upload_f32(&up_flat);
@@ -5250,15 +5328,28 @@ fn prefill_slow_layer_gpu(
     gpu.gpu_silu_mul(&gate_buf, &up_buf, &gate_up_buf, total_intermediate);
     let gate_up_data = gpu.read_f32(&gate_up_buf, seq_len * INTERMEDIATE_SIZE);
 
-    let mut ffn_out = Array2::<f32>::zeros((seq_len, DIM));
-    for s in 0..seq_len {
-        let row_start = s * INTERMEDIATE_SIZE;
-        let row_end = row_start + INTERMEDIATE_SIZE;
-        let ffn_row = gpu.matvec_f32(&gw.w2, &gate_up_data[row_start..row_end], DIM, INTERMEDIATE_SIZE);
-        for j in 0..DIM {
-            ffn_out[[s, j]] = ffn_row[j];
-        }
+    // 12. Down projection via cblas_sgemm (replaces 244 per-row matvec dispatches)
+    // ffn_out[seq_len, DIM] = gate_up[seq_len, INTERMEDIATE_SIZE] × w2[DIM, INTERMEDIATE_SIZE]^T
+    let mut ffn_out_flat = vec![0.0f32; seq_len * DIM];
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            seq_len as i32,            // M
+            DIM as i32,                // N
+            INTERMEDIATE_SIZE as i32,  // K
+            1.0,                       // alpha
+            gate_up_data.as_ptr(),     // A = gate_up [seq_len, INTERMEDIATE_SIZE]
+            INTERMEDIATE_SIZE as i32,  // lda
+            gw.w2_f32.as_ptr(),        // B = w2 [DIM, INTERMEDIATE_SIZE]
+            INTERMEDIATE_SIZE as i32,  // ldb
+            0.0,                       // beta
+            ffn_out_flat.as_mut_ptr(), // C = ffn_out [seq_len, DIM]
+            DIM as i32,                // ldc
+        );
     }
+    let ffn_out = Array2::from_shape_vec((seq_len, DIM), ffn_out_flat).expect("reshape ffn_out");
 
     &h + &ffn_out
 }
@@ -5477,6 +5568,11 @@ fn run_generate(config: &GenerateConfig) {
             ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
             q_norm_w: q_norm_w.to_vec(),
             k_norm_w: k_norm_w.to_vec(),
+            wqkv_f32: bf16_bytes_to_f32_vec(&wqkv_bytes),
+            wo_f32: bf16_bytes_to_f32_vec(&wo_bytes),
+            w1_f32: bf16_bytes_to_f32_vec(&w1_bytes),
+            w3_f32: bf16_bytes_to_f32_vec(&w3_bytes),
+            w2_f32: bf16_bytes_to_f32_vec(&w2_bytes),
         });
     }
     println!("  Slow AR weights uploaded in {:.1}ms", upload_start.elapsed().as_secs_f64() * 1000.0);
