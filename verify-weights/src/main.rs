@@ -8220,7 +8220,9 @@ fn chunk_text(text: &str) -> Vec<String> {
     sentences
 }
 
-/// DAC decode: convert codebook indices to audio samples.
+/// DAC decode: convert codebook indices to audio samples (GPU-accelerated version).
+/// Used by bench-dac mode; generate/stream modes use dac_decode_cpu for pipelining.
+#[allow(dead_code)]
 fn dac_decode(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext) -> Vec<f32> {
     let t_len = all_codes.len();
 
@@ -8292,6 +8294,88 @@ fn dac_decode(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext) -> Vec
     // Final Snake + Conv + Tanh
     let alpha_final = codec.load_1d("decoder.model.5.alpha");
     dx = snake_activation_gpu(&dx, &alpha_final, gpu);
+    let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
+    let bf = codec.load_1d("decoder.model.6.conv.bias");
+    dx = causal_conv1d(&dx, &wf, &bf, 1, 96, 7, 1, 1, 1);
+    dx = tanh_activation(&dx);
+
+    dx.data
+}
+
+/// CPU-only DAC decode: identical to dac_decode but uses CPU snake_activation_fast
+/// and decoder_block instead of GPU variants. This allows DAC to run on a background
+/// thread while the GPU is busy with the next chunk's decode.
+fn dac_decode_cpu(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
+    let t_len = all_codes.len();
+
+    // Build codes array: [1, 10, T] flattened row-major
+    let mut codes_raw: Vec<i64> = vec![0; NUM_CODEBOOKS * t_len];
+    for t in 0..t_len {
+        for cb in 0..NUM_CODEBOOKS {
+            codes_raw[cb * t_len + t] = all_codes[t][cb];
+        }
+    }
+
+    // Codebook lookup
+    let sem_cb = codec.load_flat("quantizer.semantic_quantizer.quantizers.0.codebook.weight");
+    let sem_cb_data = sem_cb.0;
+    let sem_codebook_size = 4096usize;
+    let codebook_dim = 8usize;
+    let out_dim = 1024usize;
+
+    let sem_indices: Vec<i64> = (0..t_len)
+        .map(|t| codes_raw[0 * t_len + t].min((sem_codebook_size - 1) as i64))
+        .collect();
+    let sem_embed = codebook_lookup(&sem_indices, &sem_cb_data, sem_codebook_size, codebook_dim);
+
+    let (sem_out_w, _, _, _) = codec.load_3d("quantizer.semantic_quantizer.quantizers.0.out_proj.weight");
+    let sem_out_b = codec.load_1d("quantizer.semantic_quantizer.quantizers.0.out_proj.bias");
+    let z_q_semantic = out_proj_conv1d(&sem_embed, &sem_out_w, &sem_out_b, out_dim, codebook_dim);
+
+    let res_codebook_size = 1024usize;
+    let mut z_q_residual = Tensor3D::zeros(1, out_dim, t_len);
+    for cb in 0..9 {
+        let cb_name = format!("quantizer.quantizer.quantizers.{}.codebook.weight", cb);
+        let cb_data = codec.load_flat(&cb_name).0;
+        let indices: Vec<i64> = (0..t_len)
+            .map(|t| codes_raw[(cb + 1) * t_len + t].min((res_codebook_size - 1) as i64))
+            .collect();
+        let embed = codebook_lookup(&indices, &cb_data, res_codebook_size, codebook_dim);
+        let out_w_name = format!("quantizer.quantizer.quantizers.{}.out_proj.weight", cb);
+        let out_b_name = format!("quantizer.quantizer.quantizers.{}.out_proj.bias", cb);
+        let (out_w, _, _, _) = codec.load_3d(&out_w_name);
+        let out_b = codec.load_1d(&out_b_name);
+        let z_q_i = out_proj_conv1d(&embed, &out_w, &out_b, out_dim, codebook_dim);
+        for i in 0..z_q_residual.data.len() {
+            z_q_residual.data[i] += z_q_i.data[i];
+        }
+    }
+    let z_q = tensor_add(&z_q_semantic, &z_q_residual);
+
+    // Post-module transformer (CPU-only, no GPU dependency)
+    let z_q = quantizer_post_module_transformer(&z_q, &codec, "quantizer.post_module", 1024, 16, 8);
+
+    // Quantizer upsample (CPU-only)
+    let z_q = quantizer_upsample(&z_q, &codec, 1024);
+
+    // Decoder (CPU path: decoder_block instead of decoder_block_gpu)
+    let (w0, _, _, _) = codec.load_3d("decoder.model.0.conv.weight");
+    let b0 = codec.load_1d("decoder.model.0.conv.bias");
+    let mut dx = causal_conv1d(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1);
+
+    let block_configs: [(usize, usize, usize); 4] = [
+        (1536, 768, 8),
+        (768, 384, 8),
+        (384, 192, 4),
+        (192, 96, 2),
+    ];
+    for (i, (in_dim, out_dim_b, stride)) in block_configs.iter().enumerate() {
+        dx = decoder_block(&dx, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride);
+    }
+
+    // Final Snake (CPU) + Conv + Tanh
+    let alpha_final = codec.load_1d("decoder.model.5.alpha");
+    dx = snake_activation_fast(&dx, &alpha_final);
     let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
     let bf = codec.load_1d("decoder.model.6.conv.bias");
     dx = causal_conv1d(&dx, &wf, &bf, 1, 96, 7, 1, 1, 1);
@@ -8425,8 +8509,8 @@ fn run_generate(config: &GenerateConfig) {
     let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
     let speaker_tokens = tokenizer.encode("<|speaker:0|>");
 
-    // Load codec once for DAC decode
-    let codec = CodecBin::open(&config.export_dir);
+    // Load codec once for DAC decode (Arc for sharing with background DAC threads)
+    let codec = std::sync::Arc::new(CodecBin::open(&config.export_dir));
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
@@ -8535,7 +8619,29 @@ fn run_generate(config: &GenerateConfig) {
     let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
     println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
 
-    // ========== STEP 4B: GENERATE EACH CHUNK ==========
+    // ========== STEP 4B: GENERATE EACH CHUNK (pipelined: DAC on CPU thread overlaps next chunk's GPU decode) ==========
+    // Pending DAC thread from previous chunk (if any).
+    // Contains: (chunk_idx, join_handle producing (audio_samples, dac_ms))
+    let mut pending_dac: Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = None;
+
+    /// Collect the result from a pending DAC background thread, appending audio to all_audio.
+    fn collect_pending_dac(
+        pending: &mut Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)>,
+        all_audio: &mut Vec<f32>,
+        silence_gap_samples: usize,
+    ) {
+        if let Some((prev_chunk_idx, handle)) = pending.take() {
+            let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
+            println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
+                prev_chunk_idx + 1, dac_ms, chunk_audio.len(),
+                chunk_audio.len() as f64 / 44100.0);
+            if prev_chunk_idx > 0 {
+                all_audio.extend(std::iter::repeat(0.0f32).take(silence_gap_samples));
+            }
+            all_audio.extend(&chunk_audio);
+        }
+    }
+
     for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
         println!("\n========== Chunk {}/{}: \"{}\" ==========", chunk_idx + 1, chunks.len(), chunk_text);
         let chunk_start = Instant::now();
@@ -8741,20 +8847,25 @@ fn run_generate(config: &GenerateConfig) {
         if chunk_codes.is_empty() {
             println!("  WARNING: No codes generated for this chunk!");
         } else {
-            // DAC decode this chunk
-            let dac_start = Instant::now();
-            let chunk_audio = dac_decode(&chunk_codes, &codec, &gpu);
-            let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
-            println!("  DAC: {:.0}ms -> {} samples ({:.1}s)", dac_ms, chunk_audio.len(),
-                chunk_audio.len() as f64 / 44100.0);
+            // Before spawning this chunk's DAC, collect any pending DAC from previous chunk
+            // (it should be done by now since decode took ~seconds)
+            collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
 
-            // Insert silence gap between chunks
-            if chunk_idx > 0 {
-                all_audio.extend(std::iter::repeat(0.0f32).take(silence_gap_samples));
-            }
-            all_audio.extend(&chunk_audio);
+            // Spawn DAC decode on background CPU thread (pipelined with next chunk's GPU decode)
+            let codec_clone = std::sync::Arc::clone(&codec);
+            let dac_start = Instant::now();
+            println!("  [Pipeline] Spawning background DAC for chunk {}...", chunk_idx + 1);
+            let handle = std::thread::spawn(move || {
+                let audio = dac_decode_cpu(&chunk_codes, &codec_clone);
+                let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
+                (audio, dac_ms)
+            });
+            pending_dac = Some((chunk_idx, handle));
         }
     }
+
+    // Collect final pending DAC result
+    collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
 
     // ========== STEP 5: WRITE WAV ==========
     println!("\nStep 5: Writing WAV...");
@@ -8964,8 +9075,8 @@ fn run_stream(config: &GenerateConfig) {
     let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
     let speaker_tokens = tokenizer.encode("<|speaker:0|>");
 
-    // Load codec once for DAC decode
-    let codec = CodecBin::open(&config.export_dir);
+    // Load codec once for DAC decode (Arc for sharing with background DAC threads)
+    let codec = std::sync::Arc::new(CodecBin::open(&config.export_dir));
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
@@ -9085,24 +9196,84 @@ fn run_stream(config: &GenerateConfig) {
 
     println!("  Audio playback thread started");
 
-    // ========== STEP 4B: GENERATE EACH CHUNK WITH STREAMING ==========
-    // Strategy:
-    //   - Generate chunk 0 tokens + DAC -> buffer (don't play yet)
-    //   - Generate chunk 1 tokens + DAC -> send chunk 0 to player, buffer chunk 1
-    //   - For chunks 2+: send previous chunk to player as we generate the next
-    //   - After last chunk: send all remaining buffered chunks
+    // ========== STEP 4B: GENERATE EACH CHUNK WITH STREAMING (pipelined DAC) ==========
+    // Strategy (pipelined):
+    //   - Decode chunk N tokens on GPU, then spawn DAC on background CPU thread
+    //   - While DAC for chunk N runs, start decoding chunk N+1 on GPU
+    //   - When chunk N's DAC completes, send audio to player
+    //   - Buffer 1 chunk before starting playback for time-to-first-audio
     //
-    // With only 1 chunk: generate it, send it immediately.
-    // With 2+ chunks: buffer first chunk, start playback when second chunk's DAC starts.
+    // With only 1 chunk: generate it, DAC it, send immediately.
+    // With 2+ chunks: DAC(N) overlaps with decode(N+1).
 
     let mut buffered_audio: Vec<Vec<f32>> = Vec::new();
     let mut first_audio_sent = false;
     let mut time_to_first_audio: Option<f64> = None;
-    // Buffer 1 chunk before starting playback. This minimizes time-to-first-audio
-    // while ensuring the first chunk is complete (no mid-chunk silence). For multi-chunk
-    // texts, subsequent chunks stream as they complete — generation of chunk N+1 overlaps
-    // with playback of chunk N.
     let buffer_ahead = 1;
+
+    // Pending DAC thread from previous chunk (if any).
+    // Contains: (chunk_idx, join_handle producing (audio_samples, dac_ms))
+    let mut pending_dac_stream: Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = None;
+
+    /// Collect result from a pending DAC background thread for streaming mode.
+    /// Appends to all_audio and buffered_audio, and sends to audio_tx as appropriate.
+    fn collect_pending_dac_stream(
+        pending: &mut Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)>,
+        all_audio: &mut Vec<f32>,
+        buffered_audio: &mut Vec<Vec<f32>>,
+        silence_gap_samples: usize,
+        first_audio_sent: &mut bool,
+        time_to_first_audio: &mut Option<f64>,
+        total_start: &Instant,
+        audio_tx: &std::sync::mpsc::Sender<Vec<f32>>,
+        buffer_ahead: usize,
+        chunks_len: usize,
+    ) {
+        if let Some((prev_chunk_idx, handle)) = pending.take() {
+            let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
+            let audio_duration = chunk_audio.len() as f64 / 44100.0;
+            println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s audio)",
+                prev_chunk_idx + 1, dac_ms, chunk_audio.len(), audio_duration);
+
+            // Collect for WAV file output
+            if prev_chunk_idx > 0 {
+                all_audio.extend(std::iter::repeat(0.0f32).take(silence_gap_samples));
+            }
+            all_audio.extend(&chunk_audio);
+
+            // Buffer/stream logic
+            buffered_audio.push(chunk_audio);
+
+            // Once we have buffer_ahead chunks (or this is the last chunk), start sending
+            if buffered_audio.len() >= buffer_ahead || prev_chunk_idx == chunks_len - 1 {
+                if !*first_audio_sent {
+                    let ttfa = total_start.elapsed().as_secs_f64() * 1000.0;
+                    *time_to_first_audio = Some(ttfa);
+                    println!("\n  >>> TIME TO FIRST AUDIO: {:.0}ms <<<", ttfa);
+                    println!("  >>> Sending {} buffered chunk(s) to audio output <<<", buffered_audio.len());
+
+                    for (buf_idx, buf_chunk) in buffered_audio.drain(..).enumerate() {
+                        let samples = buf_chunk.len();
+                        if buf_idx > 0 {
+                            let silence = vec![0.0f32; silence_gap_samples];
+                            audio_tx.send(silence).expect("audio channel send failed");
+                        }
+                        audio_tx.send(buf_chunk).expect("audio channel send failed");
+                        println!("  >>> Sent buffered chunk {} ({} samples) to player <<<", buf_idx, samples);
+                    }
+                    *first_audio_sent = true;
+                } else {
+                    for buf_chunk in buffered_audio.drain(..) {
+                        let samples = buf_chunk.len();
+                        let silence = vec![0.0f32; silence_gap_samples];
+                        audio_tx.send(silence).expect("audio channel send failed");
+                        audio_tx.send(buf_chunk).expect("audio channel send failed");
+                        println!("  >>> Sent chunk to player ({} samples) <<<", samples);
+                    }
+                }
+            }
+        }
+    }
 
     for (chunk_idx, chunk_text_str) in chunks.iter().enumerate() {
         println!("\n========== Chunk {}/{}: \"{}\" ==========", chunk_idx + 1, chunks.len(), chunk_text_str);
@@ -9300,57 +9471,33 @@ fn run_stream(config: &GenerateConfig) {
             continue;
         }
 
-        // DAC decode this chunk
+        // Before spawning this chunk's DAC, collect any pending DAC from previous chunk
+        collect_pending_dac_stream(
+            &mut pending_dac_stream, &mut all_audio, &mut buffered_audio,
+            silence_gap_samples, &mut first_audio_sent, &mut time_to_first_audio,
+            &total_start, &audio_tx, buffer_ahead, chunks.len(),
+        );
+
+        // Spawn DAC decode on background CPU thread (pipelined with next chunk's GPU decode)
+        let codec_clone = std::sync::Arc::clone(&codec);
         let dac_start = Instant::now();
-        let chunk_audio = dac_decode(&chunk_codes, &codec, &gpu);
-        let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
-        let audio_duration = chunk_audio.len() as f64 / 44100.0;
-        println!("  DAC: {:.0}ms -> {} samples ({:.1}s audio)", dac_ms, chunk_audio.len(), audio_duration);
-
-        // Also collect for WAV file output
-        if chunk_idx > 0 {
-            all_audio.extend(std::iter::repeat(0.0f32).take(silence_gap_samples));
-        }
-        all_audio.extend(&chunk_audio);
-
-        // Buffer/stream logic
-        buffered_audio.push(chunk_audio);
-
-        // Once we have buffer_ahead chunks (or this is the last chunk), start sending
-        if buffered_audio.len() >= buffer_ahead || chunk_idx == chunks.len() - 1 {
-            if !first_audio_sent {
-                // First time sending audio: flush all buffered chunks
-                let ttfa = total_start.elapsed().as_secs_f64() * 1000.0;
-                time_to_first_audio = Some(ttfa);
-                println!("\n  >>> TIME TO FIRST AUDIO: {:.0}ms <<<", ttfa);
-                println!("  >>> Sending {} buffered chunk(s) to audio output <<<", buffered_audio.len());
-
-                for (buf_idx, buf_chunk) in buffered_audio.drain(..).enumerate() {
-                    let samples = buf_chunk.len();
-                    if buf_idx > 0 {
-                        // Insert silence gap between chunks
-                        let silence = vec![0.0f32; silence_gap_samples];
-                        audio_tx.send(silence).expect("audio channel send failed");
-                    }
-                    audio_tx.send(buf_chunk).expect("audio channel send failed");
-                    println!("  >>> Sent buffered chunk {} ({} samples) to player <<<", buf_idx, samples);
-                }
-                first_audio_sent = true;
-            } else {
-                // Subsequent chunks: send immediately as they complete
-                for buf_chunk in buffered_audio.drain(..) {
-                    let samples = buf_chunk.len();
-                    // Insert silence gap
-                    let silence = vec![0.0f32; silence_gap_samples];
-                    audio_tx.send(silence).expect("audio channel send failed");
-                    audio_tx.send(buf_chunk).expect("audio channel send failed");
-                    println!("  >>> Sent chunk to player ({} samples) <<<", samples);
-                }
-            }
-        }
+        println!("  [Pipeline] Spawning background DAC for chunk {}...", chunk_idx + 1);
+        let handle = std::thread::spawn(move || {
+            let audio = dac_decode_cpu(&chunk_codes, &codec_clone);
+            let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
+            (audio, dac_ms)
+        });
+        pending_dac_stream = Some((chunk_idx, handle));
     }
 
-    // Send any remaining buffered audio
+    // Collect final pending DAC result
+    collect_pending_dac_stream(
+        &mut pending_dac_stream, &mut all_audio, &mut buffered_audio,
+        silence_gap_samples, &mut first_audio_sent, &mut time_to_first_audio,
+        &total_start, &audio_tx, buffer_ahead, chunks.len(),
+    );
+
+    // Send any remaining buffered audio (shouldn't happen normally, but just in case)
     if !buffered_audio.is_empty() {
         if !first_audio_sent {
             let ttfa = total_start.elapsed().as_secs_f64() * 1000.0;
