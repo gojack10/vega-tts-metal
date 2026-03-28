@@ -322,7 +322,46 @@ fn matmul(a: &Array2<f32>, b: &Array2<f32>) -> Array2<f32> {
 /// input: [seq_len, in_dim], weight: [out_dim, in_dim]
 /// output: [seq_len, out_dim]
 fn linear(input: &Array2<f32>, weight: &Array2<f32>) -> Array2<f32> {
-    matmul(input, &weight.t().to_owned())
+    let m = input.shape()[0]; // seq_len
+    let k = input.shape()[1]; // in_dim
+    let n = weight.shape()[0]; // out_dim
+    assert_eq!(weight.shape()[1], k, "linear: dimension mismatch");
+
+    let mut out = Array2::<f32>::zeros((m, n));
+
+    // Use cblas_sgemm directly: C[M,N] = A[M,K] * B^T[K,N] where B is [N,K]
+    // This avoids the weight.t().to_owned() allocation.
+    let (input_ptr, input_stride) = if let Some(slice) = input.as_slice() {
+        (slice.as_ptr(), k as i32)
+    } else {
+        // Non-contiguous: fall back to ndarray dot
+        return matmul(input, &weight.t().to_owned());
+    };
+    let (weight_ptr, weight_stride) = if let Some(slice) = weight.as_slice() {
+        (slice.as_ptr(), k as i32)
+    } else {
+        return matmul(input, &weight.t().to_owned());
+    };
+
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,   // A = input [M, K]
+            CBLAS_TRANS,      // B = weight [N, K] transposed
+            m as i32,
+            n as i32,
+            k as i32,
+            1.0,
+            input_ptr,
+            input_stride,
+            weight_ptr,
+            weight_stride,
+            0.0,
+            out.as_slice_mut().unwrap().as_mut_ptr(),
+            n as i32,
+        );
+    }
+    out
 }
 
 /// SiLU activation: x * sigmoid(x)
@@ -1505,6 +1544,8 @@ struct GpuContext {
     prefill_attention_pipeline: metal::ComputePipelineState,
     slice_qkv_pipeline: metal::ComputePipelineState,
     bulk_scatter_kv_pipeline: metal::ComputePipelineState,
+    snake_pipeline: metal::ComputePipelineState,
+    f32_gemm_pipeline: metal::ComputePipelineState,
 }
 
 impl GpuContext {
@@ -1550,6 +1591,8 @@ impl GpuContext {
         let prefill_attention_pipeline = make_pipeline("prefill_causal_attention");
         let slice_qkv_pipeline = make_pipeline("slice_qkv");
         let bulk_scatter_kv_pipeline = make_pipeline("bulk_scatter_kv");
+        let snake_pipeline = make_pipeline("snake_activation_kernel");
+        let f32_gemm_pipeline = make_pipeline("f32_gemm");
 
         GpuContext {
             device,
@@ -1569,6 +1612,8 @@ impl GpuContext {
             prefill_attention_pipeline,
             slice_qkv_pipeline,
             bulk_scatter_kv_pipeline,
+            snake_pipeline,
+            f32_gemm_pipeline,
         }
     }
 
@@ -1777,6 +1822,74 @@ impl GpuContext {
         let y_buf = self.alloc_buffer((m * 4) as u64);
         self.gpu_matvec(&w_gpu, &x_buf, &y_buf, m as u32, k as u32);
         self.read_f32(&y_buf, m)
+    }
+
+    // =================================================================
+    // DAC GPU helpers
+    // =================================================================
+
+    /// Run snake activation on GPU: y[i] = x[i] + (1/alpha[c]) * sin(alpha[c] * x[i])^2
+    /// x: [channels, length] (batch=1), alpha: [channels]
+    fn gpu_snake_activation(
+        &self,
+        x_buf: &metal::Buffer,
+        alpha_buf: &metal::Buffer,
+        y_buf: &metal::Buffer,
+        channels: u32,
+        length: u32,
+    ) {
+        let total = channels * length;
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.snake_pipeline);
+        enc.set_buffer(0, Some(x_buf), 0);
+        enc.set_buffer(1, Some(alpha_buf), 0);
+        enc.set_buffer(2, Some(y_buf), 0);
+        enc.set_bytes(3, 4, &channels as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(4, 4, &length as *const u32 as *const std::ffi::c_void);
+
+        let threads_per_group: u64 = 256;
+        let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    /// Run f32 GEMM on GPU: C[M, N] = A[M, K] x B^T[N, K]
+    /// Both A and B are f32. Used for DAC decoder convolutions.
+    fn gpu_f32_gemm(
+        &self,
+        a_buf: &metal::Buffer,
+        b_buf: &metal::Buffer,
+        c_buf: &metal::Buffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) {
+        let cmd = self.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.f32_gemm_pipeline);
+        enc.set_buffer(0, Some(a_buf), 0);
+        enc.set_buffer(1, Some(b_buf), 0);
+        enc.set_buffer(2, Some(c_buf), 0);
+        enc.set_bytes(3, 4, &m as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(4, 4, &k as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(5, 4, &n as *const u32 as *const std::ffi::c_void);
+
+        // Dispatch: ceil(N/64) x ceil(M/64) threadgroups, 128 threads per group
+        let tg_x = (n as u64 + 63) / 64;
+        let tg_y = (m as u64 + 63) / 64;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(tg_x, tg_y, 1),
+            metal::MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
     }
 
     // =================================================================
@@ -3976,6 +4089,274 @@ fn snake_activation(x: &Tensor3D, alpha: &[f32]) -> Tensor3D {
     out
 }
 
+/// GPU-accelerated snake activation. x: [batch=1, channels, length], alpha: [channels]
+/// For large tensors uses Metal GPU kernel; for small tensors uses optimized CPU.
+fn snake_activation_gpu(x: &Tensor3D, alpha: &[f32], gpu: &GpuContext) -> Tensor3D {
+    assert_eq!(x.d0, 1, "GPU snake assumes batch=1");
+    let total = x.d1 * x.d2;
+
+    // For small tensors, GPU dispatch overhead dominates. Use CPU.
+    // Threshold: ~50K elements. Below this, CPU is faster.
+    if total < 50_000 {
+        return snake_activation_fast(x, alpha);
+    }
+
+    let channels = x.d1 as u32;
+    let length = x.d2 as u32;
+
+    // Allocate output buffer and create zero-copy input buffers
+    let x_buf = gpu.upload_f32(&x.data);
+    let alpha_buf = gpu.upload_f32(alpha);
+    let y_buf = gpu.alloc_buffer((total * 4) as u64);
+
+    // Dispatch kernel
+    let cmd = gpu.queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&gpu.snake_pipeline);
+    enc.set_buffer(0, Some(&x_buf), 0);
+    enc.set_buffer(1, Some(&alpha_buf), 0);
+    enc.set_buffer(2, Some(&y_buf), 0);
+    enc.set_bytes(3, 4, &channels as *const u32 as *const std::ffi::c_void);
+    enc.set_bytes(4, 4, &length as *const u32 as *const std::ffi::c_void);
+    let threads_per_group: u64 = 256;
+    let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+    enc.dispatch_thread_groups(
+        metal::MTLSize::new(num_groups, 1, 1),
+        metal::MTLSize::new(threads_per_group, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let result_data = gpu.read_f32(&y_buf, total);
+    Tensor3D {
+        data: result_data,
+        d0: x.d0,
+        d1: x.d1,
+        d2: x.d2,
+    }
+}
+
+/// CPU-optimized snake activation: processes data linearly for better cache behavior.
+/// x: [batch=1, channels, length], alpha: [channels]
+fn snake_activation_fast(x: &Tensor3D, alpha: &[f32]) -> Tensor3D {
+    let total = x.data.len();
+    let mut out_data = vec![0.0f32; total];
+    let length = x.d2;
+
+    // Process linearly: data is laid out as [channels, length]
+    // For each channel c, process all length elements contiguously
+    for c in 0..x.d1 {
+        let a = alpha[c];
+        let inv_a = 1.0 / (a + 1e-9);
+        let offset = c * length;
+        let src = &x.data[offset..offset + length];
+        let dst = &mut out_data[offset..offset + length];
+        for t in 0..length {
+            let v = src[t];
+            let s = (a * v).sin();
+            dst[t] = v + inv_a * s * s;
+        }
+    }
+
+    Tensor3D {
+        data: out_data,
+        d0: x.d0,
+        d1: x.d1,
+        d2: x.d2,
+    }
+}
+
+#[allow(dead_code)]
+/// GPU-accelerated Conv1d for pointwise (kernel_size=1, groups=1, stride=1, dilation=1).
+/// input: [batch=1, in_ch, length], weight: [out_ch, in_ch], bias: [out_ch]
+/// output: [batch=1, out_ch, length]
+/// This is just a GEMM: output = weight @ input (treating input as [in_ch, length] matrix)
+fn conv1d_pointwise_gpu(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    out_ch: usize,
+    in_ch: usize,
+    gpu: &GpuContext,
+) -> Tensor3D {
+    assert_eq!(input.d0, 1, "GPU conv1d_pointwise assumes batch=1");
+    assert_eq!(input.d1, in_ch);
+    let length = input.d2;
+
+    // weight: [out_ch, in_ch] row-major
+    // input:  [in_ch, length] row-major
+    // output = weight[out_ch, in_ch] @ input[in_ch, length] = [out_ch, length]
+    //
+    // Using f32_gemm which computes C[M,N] = A[M,K] x B^T[N,K]:
+    // We want C[out_ch, length] = weight[out_ch, in_ch] @ input[in_ch, length]
+    // = weight[out_ch, in_ch] @ (input^T)^T[in_ch, length]
+    //
+    // Hmm, f32_gemm computes A @ B^T. So if A=weight[out_ch, in_ch] and B=input_T[length, in_ch],
+    // then C = A @ B^T = weight[out_ch, in_ch] @ input[in_ch, length] = correct!
+    // But input is stored as [in_ch, length] which when viewed as [length, in_ch] via transpose
+    // is actually: we need B[N,K] = input transposed = [length, in_ch].
+    // input stored row-major as [in_ch, length], so viewed as B^T[N,K]=[length, in_ch]:
+    // B[n,k] = input[k * length + n]... that's not right for just reinterpretation.
+    //
+    // Let's think differently. We want: out[out_ch, length] = weight[out_ch, in_ch] @ inp[in_ch, length]
+    // Transpose both sides: out^T[length, out_ch] = inp^T[length, in_ch] @ weight^T[in_ch, out_ch]
+    // f32_gemm computes: C[M,N] = A[M,K] @ B^T[N,K]
+    // If A = inp^T[length, in_ch], B = weight[out_ch, in_ch], then
+    // C[length, out_ch] = inp^T[length, in_ch] @ weight^T[in_ch, out_ch] = out^T -- correct!
+    //
+    // So: M=length, K=in_ch, N=out_ch
+    // A is inp^T (need to transpose input to [length, in_ch])
+    // B is weight[out_ch, in_ch] (as-is)
+
+    // Transpose input from [in_ch, length] to [length, in_ch]
+    let mut inp_t = vec![0.0f32; in_ch * length];
+    for ic in 0..in_ch {
+        for t in 0..length {
+            inp_t[t * in_ch + ic] = input.data[ic * length + t];
+        }
+    }
+
+    let a_buf = gpu.upload_f32(&inp_t);
+    let b_buf = gpu.upload_f32(weight);
+    let c_buf = gpu.alloc_buffer((length * out_ch * 4) as u64);
+
+    gpu.gpu_f32_gemm(&a_buf, &b_buf, &c_buf, length as u32, in_ch as u32, out_ch as u32);
+
+    // Result is C[length, out_ch] = out^T. Need to transpose to [out_ch, length]
+    let c_data = gpu.read_f32(&c_buf, length * out_ch);
+    let mut out_data = vec![0.0f32; out_ch * length];
+    for t in 0..length {
+        for oc in 0..out_ch {
+            let val = c_data[t * out_ch + oc] + if !bias.is_empty() { bias[oc] } else { 0.0 };
+            out_data[oc * length + t] = val;
+        }
+    }
+
+    Tensor3D {
+        data: out_data,
+        d0: 1,
+        d1: out_ch,
+        d2: length,
+    }
+}
+
+#[allow(dead_code)]
+/// GPU-accelerated Conv1d for kernel_size > 1, groups=1, any stride/dilation.
+/// Uses CPU im2col + GPU GEMM + CPU bias/transpose.
+fn conv1d_gpu(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    out_ch: usize,
+    in_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    dilation: usize,
+    gpu: &GpuContext,
+) -> Tensor3D {
+    assert_eq!(input.d0, 1, "GPU conv1d assumes batch=1");
+    let in_len = input.d2;
+    let effective_ks = (kernel_size - 1) * dilation + 1;
+    assert!(in_len >= effective_ks);
+    let out_len = (in_len - effective_ks) / stride + 1;
+    let col_k = in_ch * kernel_size;
+
+    // im2col: [out_len, col_k]
+    let mut col = vec![0.0f32; out_len * col_k];
+    for ot in 0..out_len {
+        let row_offset = ot * col_k;
+        for ic in 0..in_ch {
+            let input_ch_offset = ic * in_len;
+            let col_ic_offset = row_offset + ic * kernel_size;
+            for k in 0..kernel_size {
+                let it = ot * stride + k * dilation;
+                col[col_ic_offset + k] = input.data[input_ch_offset + it];
+            }
+        }
+    }
+
+    // GEMM: result[out_len, out_ch] = col[out_len, col_k] @ weight^T[col_k, out_ch]
+    // f32_gemm: C[M,N] = A[M,K] @ B^T[N,K]
+    // A = col[out_len, col_k], B = weight[out_ch, col_k]
+    // C[out_len, out_ch] = col @ weight^T -- correct!
+    let a_buf = gpu.upload_f32(&col);
+    let b_buf = gpu.upload_f32(weight);
+    let c_buf = gpu.alloc_buffer((out_len * out_ch * 4) as u64);
+
+    gpu.gpu_f32_gemm(&a_buf, &b_buf, &c_buf, out_len as u32, col_k as u32, out_ch as u32);
+
+    // Transpose C[out_len, out_ch] -> output[out_ch, out_len] and add bias
+    let c_data = gpu.read_f32(&c_buf, out_len * out_ch);
+    let mut out_data = vec![0.0f32; out_ch * out_len];
+    if !bias.is_empty() {
+        for ot in 0..out_len {
+            let gemm_row = ot * out_ch;
+            for oc in 0..out_ch {
+                out_data[oc * out_len + ot] = c_data[gemm_row + oc] + bias[oc];
+            }
+        }
+    } else {
+        for ot in 0..out_len {
+            let gemm_row = ot * out_ch;
+            for oc in 0..out_ch {
+                out_data[oc * out_len + ot] = c_data[gemm_row + oc];
+            }
+        }
+    }
+
+    Tensor3D {
+        data: out_data,
+        d0: 1,
+        d1: out_ch,
+        d2: out_len,
+    }
+}
+
+#[allow(dead_code)]
+/// GPU-accelerated causal_conv1d.
+fn causal_conv1d_gpu(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    out_ch: usize,
+    in_ch_per_group: usize,
+    kernel_size: usize,
+    stride: usize,
+    dilation: usize,
+    groups: usize,
+    gpu: &GpuContext,
+) -> Tensor3D {
+    // Only GPU-accelerate groups=1 cases (standard conv, not depthwise)
+    if groups != 1 {
+        return causal_conv1d(input, weight, bias, out_ch, in_ch_per_group, kernel_size, stride, dilation, groups);
+    }
+
+    let effective_ks = (kernel_size - 1) * dilation + 1;
+    let padding = effective_ks - stride;
+
+    let length = input.d2;
+    let padding_total = padding;
+    let n_frames_f = (length as f64 - kernel_size as f64 + padding_total as f64)
+        / stride as f64
+        + 1.0;
+    let ideal_length =
+        ((n_frames_f.ceil() as usize) - 1) * stride + (kernel_size - padding_total);
+    let extra_padding = if ideal_length > length {
+        ideal_length - length
+    } else {
+        0
+    };
+
+    let padded = pad1d_zeros(input, padding, extra_padding);
+
+    if kernel_size == 1 {
+        conv1d_pointwise_gpu(&padded, weight, bias, out_ch, in_ch_per_group, gpu)
+    } else {
+        conv1d_gpu(&padded, weight, bias, out_ch, in_ch_per_group, kernel_size, stride, dilation, gpu)
+    }
+}
+
 /// Conv1d: standard convolution. No padding applied here.
 /// input: [batch, in_ch, length]
 /// weight: [out_ch, in_ch_per_group, kernel_size] stored flat
@@ -4417,11 +4798,13 @@ fn conv_transpose1d(
 fn pad1d_zeros(x: &Tensor3D, pad_left: usize, pad_right: usize) -> Tensor3D {
     let new_len = x.d2 + pad_left + pad_right;
     let mut out = Tensor3D::zeros(x.d0, x.d1, new_len);
+    // Fast path: copy each channel's contiguous slice
     for b in 0..x.d0 {
         for c in 0..x.d1 {
-            for t in 0..x.d2 {
-                out.set(b, c, pad_left + t, x.get(b, c, t));
-            }
+            let src_start = (b * x.d1 + c) * x.d2;
+            let dst_start = (b * x.d1 + c) * new_len + pad_left;
+            out.data[dst_start..dst_start + x.d2]
+                .copy_from_slice(&x.data[src_start..src_start + x.d2]);
         }
     }
     out
@@ -4431,11 +4814,13 @@ fn pad1d_zeros(x: &Tensor3D, pad_left: usize, pad_right: usize) -> Tensor3D {
 fn unpad1d(x: &Tensor3D, pad_left: usize, pad_right: usize) -> Tensor3D {
     let new_len = x.d2 - pad_left - pad_right;
     let mut out = Tensor3D::zeros(x.d0, x.d1, new_len);
+    // Fast path: copy each channel's contiguous slice
     for b in 0..x.d0 {
         for c in 0..x.d1 {
-            for t in 0..new_len {
-                out.set(b, c, t, x.get(b, c, pad_left + t));
-            }
+            let src_start = (b * x.d1 + c) * x.d2 + pad_left;
+            let dst_start = (b * x.d1 + c) * new_len;
+            out.data[dst_start..dst_start + new_len]
+                .copy_from_slice(&x.data[src_start..src_start + new_len]);
         }
     }
     out
@@ -4470,6 +4855,115 @@ fn causal_conv1d(
     } else {
         0
     };
+
+    // Fast path for pointwise (k=1): no padding needed, direct GEMM
+    if groups == 1 && kernel_size == 1 && stride == 1 && input.d0 == 1 {
+        let in_ch = input.d1;
+        let in_len = input.d2;
+        // weight: [out_ch, in_ch * 1] = [out_ch, in_ch]
+        // output[out_ch, in_len] = weight[out_ch, in_ch] @ input[in_ch, in_len]
+        let mut output = Tensor3D::zeros(1, out_ch, in_len);
+        unsafe {
+            cblas_sgemm(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,  // weight: [out_ch, in_ch]
+                CBLAS_NO_TRANS,  // input: [in_ch, in_len]
+                out_ch as i32,   // M = out_ch
+                in_len as i32,   // N = in_len
+                in_ch as i32,    // K = in_ch
+                1.0,
+                weight.as_ptr(),
+                in_ch as i32,    // lda = in_ch
+                input.data.as_ptr(),
+                in_len as i32,   // ldb = in_len
+                0.0,
+                output.data.as_mut_ptr(),
+                in_len as i32,   // ldc = in_len
+            );
+        }
+        // Add bias
+        if !bias.is_empty() {
+            for oc in 0..out_ch {
+                let bias_val = bias[oc];
+                let row_start = oc * in_len;
+                for ot in 0..in_len {
+                    output.data[row_start + ot] += bias_val;
+                }
+            }
+        }
+        return output;
+    }
+
+    // Fast path: groups=1, kernel_size>1, batch=1, stride=1
+    // Uses kernel-slice decomposition: output = sum_{k} W_k @ input_shifted_k
+    // Avoids the huge im2col matrix. Padded input created via fast memcpy.
+    if groups == 1 && kernel_size > 1 && input.d0 == 1 && stride == 1 {
+        let in_ch = input.d1;
+        let in_len = input.d2;
+        let pad_left = padding;
+        let pad_right = extra_padding;
+        let padded_len = in_len + pad_left + pad_right;
+        let out_len = (padded_len - effective_ks) / stride + 1;
+
+        // Build padded input via fast channel-wise memcpy
+        let mut padded_data = vec![0.0f32; in_ch * padded_len];
+        for ic in 0..in_ch {
+            let src_start = ic * in_len;
+            let dst_start = ic * padded_len + pad_left;
+            padded_data[dst_start..dst_start + in_len]
+                .copy_from_slice(&input.data[src_start..src_start + in_len]);
+        }
+
+        // Extract per-tap weight slices: W_k[out_ch, in_ch]
+        let mut w_slices = vec![0.0f32; kernel_size * out_ch * in_ch];
+        for k in 0..kernel_size {
+            for oc in 0..out_ch {
+                for ic in 0..in_ch {
+                    w_slices[k * out_ch * in_ch + oc * in_ch + ic] =
+                        weight[oc * in_ch * kernel_size + ic * kernel_size + k];
+                }
+            }
+        }
+
+        // Accumulate: output[out_ch, out_len] = sum_{k} W_k @ shifted_input
+        let mut output = Tensor3D::zeros(1, out_ch, out_len);
+
+        for k in 0..kernel_size {
+            let shift = k * dilation;
+            let beta = if k == 0 { 0.0f32 } else { 1.0f32 };
+            unsafe {
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_NO_TRANS,
+                    out_ch as i32,
+                    out_len as i32,
+                    in_ch as i32,
+                    1.0,
+                    w_slices[k * out_ch * in_ch..].as_ptr(),
+                    in_ch as i32,
+                    padded_data[shift..].as_ptr(),
+                    padded_len as i32,
+                    beta,
+                    output.data.as_mut_ptr(),
+                    out_len as i32,
+                );
+            }
+        }
+
+        // Add bias
+        if !bias.is_empty() {
+            for oc in 0..out_ch {
+                let bias_val = bias[oc];
+                let row_start = oc * out_len;
+                for ot in 0..out_len {
+                    output.data[row_start + ot] += bias_val;
+                }
+            }
+        }
+
+        return output;
+    }
 
     let padded = pad1d_zeros(input, padding, extra_padding);
 
@@ -4525,6 +5019,16 @@ fn tensor_add(a: &Tensor3D, b: &Tensor3D) -> Tensor3D {
         out.data[i] += b.data[i];
     }
     out
+}
+
+#[allow(dead_code)]
+/// Add b into a in-place, consuming a.
+fn tensor_add_inplace(mut a: Tensor3D, b: &Tensor3D) -> Tensor3D {
+    assert_eq!(a.data.len(), b.data.len(), "tensor_add_inplace: shape mismatch");
+    for i in 0..a.data.len() {
+        a.data[i] += b.data[i];
+    }
+    a
 }
 
 // --- DAC Decoder building blocks ---
@@ -4595,6 +5099,70 @@ fn decoder_block(
 
     // block.4 = ResidualUnit(output_dim, dilation=9)
     residual_unit(&x, codec, &format!("{}.block.4", prefix), output_dim, 9)
+}
+
+/// GPU-accelerated ResidualUnit.
+fn residual_unit_gpu(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    dim: usize,
+    dilation: usize,
+    gpu: &GpuContext,
+) -> Tensor3D {
+    let alpha0 = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let x = snake_activation_gpu(input, &alpha0, gpu);
+
+    let (w1, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b1 = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let x = causal_conv1d(&x, &w1, &b1, dim, dim, 7, 1, dilation, 1);
+
+    let alpha2 = codec.load_1d(&format!("{}.block.2.alpha", prefix));
+    let x = snake_activation_gpu(&x, &alpha2, gpu);
+
+    let (w3, _, _, _) = codec.load_3d(&format!("{}.block.3.conv.weight", prefix));
+    let b3 = codec.load_1d(&format!("{}.block.3.conv.bias", prefix));
+    let mut y = causal_conv1d(&x, &w3, &b3, dim, dim, 1, 1, 1, 1);
+
+    // Residual: add input into y in-place
+    let pad = input.d2 as isize - y.d2 as isize;
+    if pad > 0 {
+        for c in 0..y.d1 {
+            let y_start = c * y.d2;
+            let x_start = c * input.d2;
+            for t in 0..y.d2 {
+                y.data[y_start + t] += input.data[x_start + t];
+            }
+        }
+    } else {
+        for i in 0..y.data.len() {
+            y.data[i] += input.data[i];
+        }
+    }
+    y
+}
+
+/// GPU-accelerated DecoderBlock.
+fn decoder_block_gpu(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    input_dim: usize,
+    output_dim: usize,
+    stride: usize,
+    gpu: &GpuContext,
+) -> Tensor3D {
+    let alpha = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let x = snake_activation_gpu(input, &alpha, gpu);
+
+    let kernel_size = 2 * stride;
+    let (w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let x = causal_conv_transpose1d(&x, &w, &b, input_dim, output_dim, kernel_size, stride);
+
+    let x = residual_unit_gpu(&x, codec, &format!("{}.block.2", prefix), output_dim, 1, gpu);
+    let x = residual_unit_gpu(&x, codec, &format!("{}.block.3", prefix), output_dim, 3, gpu);
+    residual_unit_gpu(&x, codec, &format!("{}.block.4", prefix), output_dim, 9, gpu)
 }
 
 /// Layer norm (channels last): x is [batch, length, channels]
@@ -4863,17 +5431,13 @@ fn quantizer_post_module_transformer(
         .unwrap();
         let attn_projected = linear(&attn_out, &wo);
 
-        // Attention layer scale
+        // Attention layer scale + residual (in-place, no clone)
         let attn_ls = codec.load_1d(&format!("{}.attention_layer_scale.gamma", lp));
-        let mut scaled_attn = attn_projected.clone();
         for t in 0..length {
             for d in 0..dim {
-                scaled_attn[[t, d]] *= attn_ls[d];
+                x[[t, d]] += attn_projected[[t, d]] * attn_ls[d];
             }
         }
-
-        // Residual
-        x = &x + &scaled_attn;
 
         // FFN
         let ffn_norm_w_data = codec.load_1d(&format!("{}.ffn_norm.weight", lp));
@@ -4887,27 +5451,24 @@ fn quantizer_post_module_transformer(
         let w2_data = codec.load_flat(&format!("{}.feed_forward.w2.weight", lp));
         let w2 = Array2::from_shape_vec((w2_data.1[0], w2_data.1[1]), w2_data.0).unwrap();
 
-        let h1 = silu(&linear(&ffn_normed, &w1));
+        let mut h1 = linear(&ffn_normed, &w1);
         let h3 = linear(&ffn_normed, &w3);
-        // Element-wise multiply
-        let mut h = Array2::<f32>::zeros((length, w1_data.1[0]));
-        for t in 0..length {
-            for d in 0..w1_data.1[0] {
-                h[[t, d]] = h1[[t, d]] * h3[[t, d]];
-            }
+        // Fused SiLU(h1) * h3, in-place into h1
+        let h1_slice = h1.as_slice_mut().unwrap();
+        let h3_slice = h3.as_slice().unwrap();
+        for i in 0..h1_slice.len() {
+            let v = h1_slice[i];
+            h1_slice[i] = v * (1.0 / (1.0 + (-v).exp())) * h3_slice[i];
         }
-        let ffn_out = linear(&h, &w2);
+        let ffn_out = linear(&h1, &w2);
 
-        // FFN layer scale
+        // FFN layer scale + residual (in-place, no clone)
         let ffn_ls = codec.load_1d(&format!("{}.ffn_layer_scale.gamma", lp));
-        let mut scaled_ffn = ffn_out.clone();
         for t in 0..length {
             for d in 0..dim {
-                scaled_ffn[[t, d]] *= ffn_ls[d];
+                x[[t, d]] += ffn_out[[t, d]] * ffn_ls[d];
             }
         }
-
-        x = &x + &scaled_ffn;
     }
 
     // Final RMSNorm
@@ -5335,11 +5896,12 @@ fn residual_unit_timed(
     dim: usize,
     dilation: usize,
     timings: &mut DacTimings,
+    gpu: &GpuContext,
 ) -> Tensor3D {
     // block.0 = Snake1d(dim)
     let alpha0 = codec.load_1d(&format!("{}.block.0.alpha", prefix));
     let t0 = Instant::now();
-    let x = snake_activation(input, &alpha0);
+    let x = snake_activation_gpu(input, &alpha0, gpu);
     timings.snake_ns += t0.elapsed().as_nanos() as u64;
 
     // block.1 = CausalWNConv1d(dim, dim, kernel_size=7, dilation=dilation)
@@ -5352,28 +5914,36 @@ fn residual_unit_timed(
     // block.2 = Snake1d(dim)
     let alpha2 = codec.load_1d(&format!("{}.block.2.alpha", prefix));
     let t2 = Instant::now();
-    let x = snake_activation(&x, &alpha2);
+    let x = snake_activation_gpu(&x, &alpha2, gpu);
     timings.snake_ns += t2.elapsed().as_nanos() as u64;
 
     // block.3 = CausalWNConv1d(dim, dim, kernel_size=1)
     let (w3, _, _, _) = codec.load_3d(&format!("{}.block.3.conv.weight", prefix));
     let b3 = codec.load_1d(&format!("{}.block.3.conv.bias", prefix));
     let t3 = Instant::now();
-    let y = causal_conv1d(&x, &w3, &b3, dim, dim, 1, 1, 1, 1);
+    let mut y = causal_conv1d(&x, &w3, &b3, dim, dim, 1, 1, 1, 1);
     timings.conv1d_ns += t3.elapsed().as_nanos() as u64;
 
-    // Residual: trim input if needed
+    // Residual: add input to y in-place (avoids cloning input)
     let t4 = Instant::now();
     let pad = input.d2 as isize - y.d2 as isize;
-    let residual = if pad > 0 {
-        unpad1d(input, 0, pad as usize)
+    if pad > 0 {
+        // Need to trim input from the end (causal padding)
+        for c in 0..y.d1 {
+            let y_start = c * y.d2;
+            let x_start = c * input.d2;
+            for t in 0..y.d2 {
+                y.data[y_start + t] += input.data[x_start + t];
+            }
+        }
     } else {
-        input.clone()
-    };
-    let result = tensor_add(&residual, &y);
+        for i in 0..y.data.len() {
+            y.data[i] += input.data[i];
+        }
+    }
     timings.other_ns += t4.elapsed().as_nanos() as u64;
 
-    result
+    y
 }
 
 /// Timed version of decoder_block: accumulates timings into DacTimings.
@@ -5385,11 +5955,12 @@ fn decoder_block_timed(
     output_dim: usize,
     stride: usize,
     timings: &mut DacTimings,
+    gpu: &GpuContext,
 ) -> Tensor3D {
     // block.0 = Snake1d(input_dim)
     let alpha = codec.load_1d(&format!("{}.block.0.alpha", prefix));
     let t0 = Instant::now();
-    let x = snake_activation(input, &alpha);
+    let x = snake_activation_gpu(input, &alpha, gpu);
     timings.snake_ns += t0.elapsed().as_nanos() as u64;
 
     // block.1 = CausalWNConvTranspose1d
@@ -5401,9 +5972,9 @@ fn decoder_block_timed(
     timings.conv_transpose1d_ns += t1.elapsed().as_nanos() as u64;
 
     // Residual units
-    let x = residual_unit_timed(&x, codec, &format!("{}.block.2", prefix), output_dim, 1, timings);
-    let x = residual_unit_timed(&x, codec, &format!("{}.block.3", prefix), output_dim, 3, timings);
-    residual_unit_timed(&x, codec, &format!("{}.block.4", prefix), output_dim, 9, timings)
+    let x = residual_unit_timed(&x, codec, &format!("{}.block.2", prefix), output_dim, 1, timings, gpu);
+    let x = residual_unit_timed(&x, codec, &format!("{}.block.3", prefix), output_dim, 3, timings, gpu);
+    residual_unit_timed(&x, codec, &format!("{}.block.4", prefix), output_dim, 9, timings, gpu)
 }
 
 /// Timed version of convnext_block: accumulates timings into DacTimings.
@@ -5773,6 +6344,9 @@ fn run_bench_bw(export_dir: &PathBuf) {
 fn run_bench_dac(export_dir: &PathBuf) {
     println!("=== bench-dac: DAC Codec Decoder Benchmark ===\n");
 
+    // Initialize GPU for DAC acceleration
+    let gpu = GpuContext::new();
+
     // Load codec weights
     let codec = CodecBin::open(export_dir);
 
@@ -5883,6 +6457,7 @@ fn run_bench_dac(export_dir: &PathBuf) {
             *out_dim,
             *stride,
             &mut timings,
+            &gpu,
         );
         println!("  Step 4{} (decoder block {}): done, x=[1, {}, {}]",
             (b'b' + i as u8) as char, i, x.d1, x.d2);
@@ -5891,7 +6466,7 @@ fn run_bench_dac(export_dir: &PathBuf) {
     // Final Snake + Conv + Tanh
     let alpha_final = codec.load_1d("decoder.model.5.alpha");
     let tf0 = Instant::now();
-    x = snake_activation(&x, &alpha_final);
+    x = snake_activation_gpu(&x, &alpha_final, &gpu);
     timings.snake_ns += tf0.elapsed().as_nanos() as u64;
 
     let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
@@ -7646,7 +8221,7 @@ fn chunk_text(text: &str) -> Vec<String> {
 }
 
 /// DAC decode: convert codebook indices to audio samples.
-fn dac_decode(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
+fn dac_decode(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext) -> Vec<f32> {
     let t_len = all_codes.len();
 
     // Build codes array: [1, 10, T] flattened row-major
@@ -7711,12 +8286,12 @@ fn dac_decode(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
         (192, 96, 2),
     ];
     for (i, (in_dim, out_dim_b, stride)) in block_configs.iter().enumerate() {
-        dx = decoder_block(&dx, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride);
+        dx = decoder_block_gpu(&dx, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride, gpu);
     }
 
     // Final Snake + Conv + Tanh
     let alpha_final = codec.load_1d("decoder.model.5.alpha");
-    dx = snake_activation(&dx, &alpha_final);
+    dx = snake_activation_gpu(&dx, &alpha_final, gpu);
     let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
     let bf = codec.load_1d("decoder.model.6.conv.bias");
     dx = causal_conv1d(&dx, &wf, &bf, 1, 96, 7, 1, 1, 1);
@@ -8168,7 +8743,7 @@ fn run_generate(config: &GenerateConfig) {
         } else {
             // DAC decode this chunk
             let dac_start = Instant::now();
-            let chunk_audio = dac_decode(&chunk_codes, &codec);
+            let chunk_audio = dac_decode(&chunk_codes, &codec, &gpu);
             let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
             println!("  DAC: {:.0}ms -> {} samples ({:.1}s)", dac_ms, chunk_audio.len(),
                 chunk_audio.len() as f64 / 44100.0);

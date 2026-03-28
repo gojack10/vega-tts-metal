@@ -8,7 +8,7 @@ The SiftText tree **"Voice Pipeline"** has the full project context. Start at:
 - **"Fish Speech s1-mini"** — top-level project node
 - **"Next Steps"** — execution plan, current timing, all optimization history
 - **"T15 Long-Form TTS Optimization"** — current optimization hub
-- **"Area 8: GEMM Kernel Tiling"** — current/next task
+- **"Area 13: DAC on GPU"** — current/next task
 
 Search SiftText with `ideation_search` query "Fish Speech" or "Next Steps" to find nodes.
 
@@ -39,13 +39,13 @@ cargo build --release
 ```
 
 ## Current Performance (2026-03-28)
-- **Short-form: ~8s** for 1.7s audio (was 145s, **18x speedup**)
-- **Long-form: 302s** for 81s audio (3.75x realtime)
-- Prefill: 2.5s (GPU) | Decode: ~45ms/tok steady-state (was 58ms) | DAC: 1.6s
+- **Short-form: ~7.5s** for 1.7s audio (was 145s, **~19x speedup**)
+- **Long-form: ~220s est** for 81s audio (~2.7x realtime)
+- Prefill: 710ms (GPU simdgroup GEMM) | Decode: 50ms/tok steady-state | DAC: 1.6s
 - Decode: bf16_matvec kernel at 99% BW efficiency (53 GB/s of 53.3 GB/s raw)
 - Batched command buffers: 1 GPU sync for all 28 slow layers, 1 sync per fast codebook
-- Prefill GEMM is GPU compute-bound (~40x from peak, next optimization target)
 - 14+ Metal kernels, GPU-resident KV caches
+- Next target: DAC on GPU (~2s→~1s/chunk)
 
 ## Critical Rules
 - NEVER use current fish-speech HEAD (v2.0.0/S2) inference code with s1-mini — it silently fails

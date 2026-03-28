@@ -960,3 +960,183 @@ kernel void bulk_scatter_kv(
     k_cache[dst_idx] = k_src[src_idx];
     v_cache[dst_idx] = v_src[src_idx];
 }
+
+// =====================================================================
+// snake_activation: y[i] = x[i] + (1/alpha[c]) * sin(alpha[c] * x[i])^2
+//
+// x: [channels, length] (batch=1 assumed, flattened as channels-major)
+// alpha: [channels]
+// y: [channels, length] output
+//
+// Total threads = channels * length. Each thread computes one element.
+// =====================================================================
+kernel void snake_activation_kernel(
+    device const float *x [[buffer(0)]],
+    device const float *alpha [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint &channels [[buffer(3)]],
+    constant uint &length [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint total = channels * length;
+    if (tid >= total) return;
+
+    uint c = tid / length;
+    float a = alpha[c];
+    float inv_a = 1.0f / (a + 1e-9f);
+    float v = x[tid];
+    float s = sin(a * v);
+    y[tid] = v + inv_a * s * s;
+}
+
+// =====================================================================
+// f32_gemm: C[M, N] = A[M, K] x B^T[N, K]
+//
+// Both A and B are f32. Same tiling strategy as bf16_gemm but no bf16 conversion.
+// Used for DAC decoder convolutions (f32 weights).
+//
+// Dispatch: ceil(M/64) x ceil(N/64) threadgroups, 128 threads per group.
+// =====================================================================
+kernel void f32_gemm(
+    device const float *A [[buffer(0)]],     // [M, K] f32
+    device const float *B [[buffer(1)]],     // [N, K] f32 (transposed: each row is one output)
+    device float *C [[buffer(2)]],           // [M, N] f32 output
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    constant uint &N [[buffer(5)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint thread_idx [[thread_index_in_threadgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]]
+) {
+    // Tile dimensions
+    constexpr uint BM = 64;
+    constexpr uint BN = 64;
+    constexpr uint BK = 16;
+    constexpr uint WM = 2;
+    constexpr uint WN = 2;
+    constexpr uint TM = BM / (8 * WM);  // 4
+    constexpr uint TN = BN / (8 * WN);  // 4
+
+    uint tg_row = tg_id.y * BM;
+    uint tg_col = tg_id.x * BN;
+
+    uint wm = simd_group_id / WN;
+    uint wn = simd_group_id % WN;
+
+    threadgroup half As[BM * BK];
+    threadgroup half Bs[BN * BK];
+
+    simdgroup_float8x8 acc[TM][TN];
+    for (uint i = 0; i < TM; i++) {
+        for (uint j = 0; j < TN; j++) {
+            acc[i][j] = simdgroup_float8x8(0);
+        }
+    }
+
+    uint num_k_tiles = (K + BK - 1) / BK;
+
+    for (uint kt = 0; kt < num_k_tiles; kt++) {
+        uint k_base = kt * BK;
+
+        // Load A tile
+        {
+            constexpr uint BK4 = BK / 4;
+            for (uint vec_idx = thread_idx; vec_idx < BM * BK4; vec_idx += 128) {
+                uint row = vec_idx / BK4;
+                uint col = (vec_idx % BK4) * 4;
+                uint global_row = tg_row + row;
+                uint global_col = k_base + col;
+                uint base = row * BK + col;
+                if (global_row < M && global_col + 3 < K) {
+                    float4 v = *(device const float4*)(A + (uint64_t)global_row * K + global_col);
+                    As[base]     = half(v.x);
+                    As[base + 1] = half(v.y);
+                    As[base + 2] = half(v.z);
+                    As[base + 3] = half(v.w);
+                } else {
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < M && global_col + i < K) {
+                            As[base + i] = half(A[(uint64_t)global_row * K + global_col + i]);
+                        } else {
+                            As[base + i] = half(0.0f);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Load B tile (f32 instead of bf16)
+        {
+            constexpr uint BK4 = BK / 4;
+            for (uint vec_idx = thread_idx; vec_idx < BN * BK4; vec_idx += 128) {
+                uint row = vec_idx / BK4;
+                uint col = (vec_idx % BK4) * 4;
+                uint global_row = tg_col + row;
+                uint global_col = k_base + col;
+                uint base = row * BK + col;
+                if (global_row < N && global_col + 3 < K) {
+                    float4 v = *(device const float4*)(B + (uint64_t)global_row * K + global_col);
+                    Bs[base]     = half(v.x);
+                    Bs[base + 1] = half(v.y);
+                    Bs[base + 2] = half(v.z);
+                    Bs[base + 3] = half(v.w);
+                } else {
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < N && global_col + i < K) {
+                            Bs[base + i] = half(B[(uint64_t)global_row * K + global_col + i]);
+                        } else {
+                            Bs[base + i] = half(0.0f);
+                        }
+                    }
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sm_row_base = wm * (BM / WM);
+        uint sm_col_base = wn * (BN / WN);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_half8x8 a_tile[TM];
+            for (uint i = 0; i < TM; i++) {
+                simdgroup_load(a_tile[i], As + (sm_row_base + i * 8) * BK + kk, BK);
+            }
+            simdgroup_half8x8 b_tile[TN];
+            for (uint j = 0; j < TN; j++) {
+                simdgroup_load(b_tile[j], Bs + (sm_col_base + j * 8) * BK + kk, BK, ulong2(0, 0), true);
+            }
+            for (uint i = 0; i < TM; i++) {
+                for (uint j = 0; j < TN; j++) {
+                    simdgroup_multiply_accumulate(acc[i][j], a_tile[i], b_tile[j], acc[i][j]);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Write results
+    uint out_row_base = tg_row + wm * (BM / WM);
+    uint out_col_base = tg_col + wn * (BN / WN);
+
+    for (uint i = 0; i < TM; i++) {
+        for (uint j = 0; j < TN; j++) {
+            uint row = out_row_base + i * 8;
+            uint col = out_col_base + j * 8;
+
+            if (row + 8 <= M && col + 8 <= N) {
+                simdgroup_store(acc[i][j], C + (uint64_t)row * N + col, N);
+            } else {
+                auto elems = acc[i][j].thread_elements();
+                uint lr = simd_lane_id / 4;
+                uint lc = (simd_lane_id % 4) * 2;
+                uint gr = row + lr;
+                uint gc = col + lc;
+                if (gr < M && gc < N)       C[(uint64_t)gr * N + gc]       = elems[0];
+                if (gr < M && gc + 1 < N)   C[(uint64_t)gr * N + gc + 1]   = elems[1];
+            }
+        }
+    }
+}
