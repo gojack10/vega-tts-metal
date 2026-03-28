@@ -616,33 +616,69 @@ kernel void bf16_gemm(
     for (uint kt = 0; kt < num_k_tiles; kt++) {
         uint k_base = kt * BK;
 
-        // ── Cooperative load of A[BM × BK] into shared memory ──
-        // 128 threads, BM*BK = 64*16 = 1024 elements, 8 elements per thread
-        for (uint idx = thread_idx; idx < BM * BK; idx += 128) {
-            uint row = idx / BK;
-            uint col = idx % BK;
-            uint global_row = tg_row + row;
-            uint global_col = k_base + col;
-            if (global_row < M && global_col < K) {
-                As[row * BK + col] = half(A[(uint64_t)global_row * K + global_col]);
-            } else {
-                As[row * BK + col] = half(0.0f);
+        // ── Cooperative vectorized load of A[BM × BK] into shared memory ──
+        // float4 loads: 4 elements per load, BK/4=4 vectors per row, BM*BK/4=256 total
+        // 128 threads → 2 float4 loads per thread (8 elements each, same count)
+        {
+            constexpr uint BK4 = BK / 4;  // 4
+            for (uint vec_idx = thread_idx; vec_idx < BM * BK4; vec_idx += 128) {
+                uint row = vec_idx / BK4;
+                uint col = (vec_idx % BK4) * 4;
+                uint global_row = tg_row + row;
+                uint global_col = k_base + col;
+                uint base = row * BK + col;
+                if (global_row < M && global_col + 3 < K) {
+                    float4 v = *(device const float4*)(A + (uint64_t)global_row * K + global_col);
+                    As[base]     = half(v.x);
+                    As[base + 1] = half(v.y);
+                    As[base + 2] = half(v.z);
+                    As[base + 3] = half(v.w);
+                } else {
+                    // Edge case: load element-by-element with bounds check
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < M && global_col + i < K) {
+                            As[base + i] = half(A[(uint64_t)global_row * K + global_col + i]);
+                        } else {
+                            As[base + i] = half(0.0f);
+                        }
+                    }
+                }
             }
         }
 
-        // ── Cooperative load of B[BN × BK] into shared memory ──
-        // B is [N, K] bf16 stored as ushort. Convert bf16 -> f32 -> half.
-        for (uint idx = thread_idx; idx < BN * BK; idx += 128) {
-            uint row = idx / BK;
-            uint col = idx % BK;
-            uint global_row = tg_col + row;
-            uint global_col = k_base + col;
-            if (global_row < N && global_col < K) {
-                ushort raw = B[(uint64_t)global_row * K + global_col];
-                float f = as_type<float>(uint(raw) << 16);
-                Bs[row * BK + col] = half(f);
-            } else {
-                Bs[row * BK + col] = half(0.0f);
+        // ── Cooperative vectorized load of B[BN × BK] into shared memory ──
+        // ushort4 loads: 4 bf16 elements per load, convert bf16 -> f32 -> half
+        // 128 threads → 2 ushort4 loads per thread
+        {
+            constexpr uint BK4 = BK / 4;  // 4
+            for (uint vec_idx = thread_idx; vec_idx < BN * BK4; vec_idx += 128) {
+                uint row = vec_idx / BK4;
+                uint col = (vec_idx % BK4) * 4;
+                uint global_row = tg_col + row;
+                uint global_col = k_base + col;
+                uint base = row * BK + col;
+                if (global_row < N && global_col + 3 < K) {
+                    ushort4 raw = *(device const ushort4*)(B + (uint64_t)global_row * K + global_col);
+                    float f0 = as_type<float>(uint(raw.x) << 16);
+                    float f1 = as_type<float>(uint(raw.y) << 16);
+                    float f2 = as_type<float>(uint(raw.z) << 16);
+                    float f3 = as_type<float>(uint(raw.w) << 16);
+                    Bs[base]     = half(f0);
+                    Bs[base + 1] = half(f1);
+                    Bs[base + 2] = half(f2);
+                    Bs[base + 3] = half(f3);
+                } else {
+                    // Edge case: load element-by-element with bounds check
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < N && global_col + i < K) {
+                            ushort raw = B[(uint64_t)global_row * K + global_col + i];
+                            float f = as_type<float>(uint(raw) << 16);
+                            Bs[base + i] = half(f);
+                        } else {
+                            Bs[base + i] = half(0.0f);
+                        }
+                    }
+                }
             }
         }
 
