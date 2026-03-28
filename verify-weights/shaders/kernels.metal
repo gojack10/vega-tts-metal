@@ -426,3 +426,129 @@ kernel void scaled_dot_product_attention(
         out_head[d] = acc;
     }
 }
+
+// =====================================================================
+// bandwidth_test: Pure memory bandwidth measurement.
+//
+// Reads a buffer as uint4 (16 bytes per load) and accumulates to prevent
+// dead code elimination. Measures raw device memory throughput.
+//
+// Dispatch: threads_per_group = 256, threadgroups = ceil(num_uint4s / (256 * 16))
+// Each thread processes 16 uint4s per outer loop iteration.
+// =====================================================================
+kernel void bandwidth_test(
+    device const uint4 *data [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant uint &num_uint4s [[buffer(2)]],
+    uint tid [[thread_position_in_grid]],
+    uint total_threads [[threads_per_grid]]
+) {
+    uint4 acc = uint4(0);
+    for (uint i = tid; i < num_uint4s; i += total_threads) {
+        acc += data[i];
+    }
+    // Write per-thread result to prevent compiler from optimizing away reads
+    out[tid] = acc.x ^ acc.y ^ acc.z ^ acc.w;
+}
+
+// =====================================================================
+// bf16_matvec_v2: ushort8 variant (2x ushort4 loads per iteration)
+//
+// Tests if ALU/ILP is limiting by doubling work per loop iteration.
+// Stride becomes 32 * 8 = 256 elements per iteration.
+// =====================================================================
+kernel void bf16_matvec_v2(
+    device const ushort *W [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    threadgroup float x_cache[3072];
+    for (uint i = tid_in_tg; i < K; i += tg_size) {
+        x_cache[i] = x[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint rows_per_tg = tg_size / 32;
+    uint row = tg_id * rows_per_tg + simd_gid;
+    if (row >= M) return;
+
+    device const ushort *w_row = W + (uint64_t)row * K;
+
+    float acc = 0.0f;
+
+    uint k = simd_lid * 8;
+    for (; k + 7 < K; k += 32 * 8) {
+        ushort4 w0 = *(device const ushort4 *)(w_row + k);
+        ushort4 w1 = *(device const ushort4 *)(w_row + k + 4);
+        acc += bf16_to_f32(w0.x) * x_cache[k]
+             + bf16_to_f32(w0.y) * x_cache[k + 1]
+             + bf16_to_f32(w0.z) * x_cache[k + 2]
+             + bf16_to_f32(w0.w) * x_cache[k + 3]
+             + bf16_to_f32(w1.x) * x_cache[k + 4]
+             + bf16_to_f32(w1.y) * x_cache[k + 5]
+             + bf16_to_f32(w1.z) * x_cache[k + 6]
+             + bf16_to_f32(w1.w) * x_cache[k + 7];
+    }
+    for (; k < K; k += 32) {
+        if (k < K) {
+            acc += bf16_to_f32(w_row[k]) * x_cache[k];
+        }
+    }
+
+    acc = simd_sum(acc);
+    if (simd_lid == 0) {
+        y[row] = acc;
+    }
+}
+
+// =====================================================================
+// bf16_matvec_no_smem: No shared memory variant
+//
+// Tests if threadgroup barrier + shared memory is overhead.
+// Reads x directly from device memory (4-12 KB fits L2 cache).
+// =====================================================================
+kernel void bf16_matvec_no_smem(
+    device const ushort *W [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    uint rows_per_tg = tg_size / 32;
+    uint row = tg_id * rows_per_tg + simd_gid;
+    if (row >= M) return;
+
+    device const ushort *w_row = W + (uint64_t)row * K;
+
+    float acc = 0.0f;
+
+    uint k = simd_lid * 4;
+    for (; k + 3 < K; k += 32 * 4) {
+        ushort4 w_bits = *(device const ushort4 *)(w_row + k);
+        acc += bf16_to_f32(w_bits.x) * x[k]
+             + bf16_to_f32(w_bits.y) * x[k + 1]
+             + bf16_to_f32(w_bits.z) * x[k + 2]
+             + bf16_to_f32(w_bits.w) * x[k + 3];
+    }
+    for (; k < K; k += 32) {
+        if (k < K) {
+            acc += bf16_to_f32(w_row[k]) * x[k];
+        }
+    }
+
+    acc = simd_sum(acc);
+    if (simd_lid == 0) {
+        y[row] = acc;
+    }
+}

@@ -1498,6 +1498,9 @@ struct GpuContext {
     attention_pipeline: metal::ComputePipelineState,
     add_pipeline: metal::ComputePipelineState,
     scatter_kv_pipeline: metal::ComputePipelineState,
+    bandwidth_test_pipeline: metal::ComputePipelineState,
+    matvec_v2_pipeline: metal::ComputePipelineState,
+    matvec_no_smem_pipeline: metal::ComputePipelineState,
 }
 
 impl GpuContext {
@@ -1528,7 +1531,7 @@ impl GpuContext {
             pipeline
         };
 
-        let matvec_pipeline = make_pipeline("bf16_matvec");
+        let matvec_pipeline = make_pipeline("bf16_matvec_no_smem");
         let rms_norm_pipeline = make_pipeline("rms_norm");
         let silu_mul_pipeline = make_pipeline("silu_mul");
         let rope_pipeline = make_pipeline("rope");
@@ -1536,6 +1539,9 @@ impl GpuContext {
         let attention_pipeline = make_pipeline("scaled_dot_product_attention");
         let add_pipeline = make_pipeline("element_wise_add");
         let scatter_kv_pipeline = make_pipeline("scatter_kv");
+        let bandwidth_test_pipeline = make_pipeline("bandwidth_test");
+        let matvec_v2_pipeline = make_pipeline("bf16_matvec_v2");
+        let matvec_no_smem_pipeline = make_pipeline("bf16_matvec_no_smem");
 
         GpuContext {
             device,
@@ -1548,6 +1554,9 @@ impl GpuContext {
             attention_pipeline,
             add_pipeline,
             scatter_kv_pipeline,
+            bandwidth_test_pipeline,
+            matvec_v2_pipeline,
+            matvec_no_smem_pipeline,
         }
     }
 
@@ -1792,6 +1801,60 @@ impl GpuContext {
         );
         // Optimized dispatch: 1 SIMD group (32 threads) per output row,
         // 256 threads per threadgroup = 8 rows per threadgroup
+        let threads_per_group: u64 = 256;
+        let rows_per_group = threads_per_group / 32;
+        let num_groups = (m as u64 + rows_per_group - 1) / rows_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode bf16_matvec_v2 (ushort8 loads) into an existing command buffer.
+    fn encode_matvec_v2(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        w_buf: &metal::Buffer,
+        x_buf: &metal::Buffer,
+        y_buf: &metal::Buffer,
+        m: u32,
+        k: u32,
+    ) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.matvec_v2_pipeline);
+        enc.set_buffer(0, Some(w_buf), 0);
+        enc.set_buffer(1, Some(x_buf), 0);
+        enc.set_buffer(2, Some(y_buf), 0);
+        enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &m as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &k as *const u32 as *const std::ffi::c_void);
+        let threads_per_group: u64 = 256;
+        let rows_per_group = threads_per_group / 32;
+        let num_groups = (m as u64 + rows_per_group - 1) / rows_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode bf16_matvec_no_smem (no shared memory) into an existing command buffer.
+    fn encode_matvec_no_smem(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        w_buf: &metal::Buffer,
+        x_buf: &metal::Buffer,
+        y_buf: &metal::Buffer,
+        m: u32,
+        k: u32,
+    ) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.matvec_no_smem_pipeline);
+        enc.set_buffer(0, Some(w_buf), 0);
+        enc.set_buffer(1, Some(x_buf), 0);
+        enc.set_buffer(2, Some(y_buf), 0);
+        enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &m as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &k as *const u32 as *const std::ffi::c_void);
         let threads_per_group: u64 = 256;
         let rows_per_group = threads_per_group / 32;
         let num_groups = (m as u64 + rows_per_group - 1) / rows_per_group;
@@ -5125,6 +5188,233 @@ fn quantizer_upsample_timed(
     x
 }
 
+fn run_bench_bw(export_dir: &PathBuf) {
+    println!("=== bench-bw: Memory Bandwidth Probe ===\n");
+    println!("Measuring raw device memory bandwidth on this M2.\n");
+
+    let gpu = GpuContext::new();
+    let model = ModelBin::open(export_dir);
+
+    // Load one layer's weight buffers (real data, real sizes)
+    let prefix = "layers.0.";
+    let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix)); // [4096, 1024] = 8.4 MB
+    let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));       // [1024, 2048] = 4.2 MB
+    let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));    // [3072, 1024] = 6.3 MB
+    let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));    // [3072, 1024] = 6.3 MB
+    let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));    // [1024, 3072] = 6.3 MB
+
+    let all_weights: Vec<(&str, Vec<u8>, u32, u32)> = vec![
+        ("wqkv [4096×1024]", wqkv_bytes, 4096, 1024),
+        ("wo   [1024×2048]", wo_bytes, 1024, 2048),
+        ("w1   [3072×1024]", w1_bytes, 3072, 1024),
+        ("w3   [3072×1024]", w3_bytes, 3072, 1024),
+        ("w2   [1024×3072]", w2_bytes, 1024, 3072),
+    ];
+
+    let total_bytes: usize = all_weights.iter().map(|(_, b, _, _)| b.len()).sum();
+    println!("  Layer 0 total weight bytes: {:.2} MB\n", total_bytes as f64 / 1e6);
+
+    // === Test 1: Raw bandwidth (bandwidth_test kernel) ===
+    println!("--- Test 1: Raw Memory Bandwidth (uint4 reads, no compute) ---\n");
+
+    // Concatenate all weights into one big buffer for a bulk read test
+    let mut all_bytes_concat: Vec<u8> = Vec::with_capacity(total_bytes);
+    for (_, bytes, _, _) in &all_weights {
+        all_bytes_concat.extend_from_slice(bytes);
+    }
+    // Pad to uint4 alignment (16 bytes)
+    while all_bytes_concat.len() % 16 != 0 {
+        all_bytes_concat.push(0);
+    }
+    let num_uint4s = (all_bytes_concat.len() / 16) as u32;
+    let data_buf = gpu.upload_bytes(&all_bytes_concat);
+
+    let threads_per_group: u64 = 256;
+    let num_groups: u64 = 512; // 131072 threads total
+    let total_threads = threads_per_group * num_groups;
+    let out_buf = gpu.device.new_buffer(
+        (total_threads * 4) as u64, // one uint per thread
+        metal::MTLResourceOptions::StorageModeShared,
+    );
+
+    // Warmup
+    for _ in 0..5 {
+        let cmd = gpu.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&gpu.bandwidth_test_pipeline);
+        enc.set_buffer(0, Some(&data_buf), 0);
+        enc.set_buffer(1, Some(&out_buf), 0);
+        enc.set_bytes(2, 4, &num_uint4s as *const u32 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+
+    // Timed runs
+    let n_iters = 50;
+    let t0 = Instant::now();
+    for _ in 0..n_iters {
+        let cmd = gpu.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&gpu.bandwidth_test_pipeline);
+        enc.set_buffer(0, Some(&data_buf), 0);
+        enc.set_buffer(1, Some(&out_buf), 0);
+        enc.set_bytes(2, 4, &num_uint4s as *const u32 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+    }
+    let raw_elapsed = t0.elapsed().as_secs_f64();
+    let raw_per_iter_ms = (raw_elapsed / n_iters as f64) * 1000.0;
+    let raw_bw_gbps = (all_bytes_concat.len() as f64 / 1e9) / (raw_elapsed / n_iters as f64);
+
+    println!("  Buffer size: {:.2} MB", all_bytes_concat.len() as f64 / 1e6);
+    println!("  {} iterations, {:.3} ms/iter", n_iters, raw_per_iter_ms);
+    println!("  Raw bandwidth: {:.1} GB/s\n", raw_bw_gbps);
+
+    // === Test 2: 3-way kernel comparison per matrix ===
+    println!("--- Test 2: Kernel Variants Per-Matrix (v1=ushort4+smem, v2=ushort8+smem, v3=ushort4+no_smem) ---\n");
+
+    let x_data: Vec<f32> = vec![1.0f32; 3072]; // max K
+    let x_buf = gpu.upload_f32(&x_data);
+    let y_buf = gpu.device.new_buffer(
+        (4096 * 4) as u64, // max M
+        metal::MTLResourceOptions::StorageModeShared,
+    );
+
+    // Helper: bench a kernel variant (individual dispatch with commit+wait)
+    let bench_individual = |pipeline: &metal::ComputePipelineState, w_buf: &metal::Buffer, m: u32, k: u32| -> f64 {
+        // Warmup
+        for _ in 0..5 {
+            let cmd = gpu.queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(pipeline);
+            enc.set_buffer(0, Some(w_buf), 0);
+            enc.set_buffer(1, Some(&x_buf), 0);
+            enc.set_buffer(2, Some(&y_buf), 0);
+            enc.set_bytes(3, 4, &m as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, 4, &k as *const u32 as *const std::ffi::c_void);
+            let tpg: u64 = 256;
+            let rpg = tpg / 32;
+            let ng = (m as u64 + rpg - 1) / rpg;
+            enc.dispatch_thread_groups(metal::MTLSize::new(ng, 1, 1), metal::MTLSize::new(tpg, 1, 1));
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+        let n = 100;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            let cmd = gpu.queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(pipeline);
+            enc.set_buffer(0, Some(w_buf), 0);
+            enc.set_buffer(1, Some(&x_buf), 0);
+            enc.set_buffer(2, Some(&y_buf), 0);
+            enc.set_bytes(3, 4, &m as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, 4, &k as *const u32 as *const std::ffi::c_void);
+            let tpg: u64 = 256;
+            let rpg = tpg / 32;
+            let ng = (m as u64 + rpg - 1) / rpg;
+            enc.dispatch_thread_groups(metal::MTLSize::new(ng, 1, 1), metal::MTLSize::new(tpg, 1, 1));
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+        (t0.elapsed().as_secs_f64() / n as f64) * 1e6 // µs per call
+    };
+
+    println!("  {:<22} {:>8} {:>8} {:>8}  {:>8}", "Matrix", "v1 (µs)", "v2 (µs)", "v3 (µs)", "floor");
+    println!("  {:-<22} {:-<8} {:-<8} {:-<8}  {:-<8}", "", "", "", "", "");
+
+    for (name, bytes, m, k) in &all_weights {
+        let w_buf = gpu.upload_bytes(bytes);
+        let floor_us = (bytes.len() as f64 / 1e9) / raw_bw_gbps * 1e6;
+
+        let v1_us = bench_individual(&gpu.matvec_pipeline, &w_buf, *m, *k);
+        let v2_us = bench_individual(&gpu.matvec_v2_pipeline, &w_buf, *m, *k);
+        let v3_us = bench_individual(&gpu.matvec_no_smem_pipeline, &w_buf, *m, *k);
+
+        println!(
+            "  {:<22} {:>7.1} {:>7.1} {:>7.1}  {:>7.1}",
+            name, v1_us, v2_us, v3_us, floor_us
+        );
+    }
+
+    // === Test 3: Full layer fused (5 matvecs in one command buffer), all 3 variants ===
+    println!("\n--- Test 3: Full Layer Fused (5 matvecs, single cmd buffer) ---\n");
+
+    let weight_bufs: Vec<metal::Buffer> = all_weights.iter().map(|(_, b, _, _)| gpu.upload_bytes(b)).collect();
+    let dims: Vec<(u32, u32)> = all_weights.iter().map(|(_, _, m, k)| (*m, *k)).collect();
+    let fused_floor_ms = (total_bytes as f64 / 1e9) / raw_bw_gbps * 1000.0;
+    let n_fused = 100;
+
+    // v1: original (ushort4 + shared memory)
+    for _ in 0..5 {
+        let cmd = gpu.queue.new_command_buffer();
+        for (i, (m, k)) in dims.iter().enumerate() { gpu.encode_matvec(cmd, &weight_bufs[i], &x_buf, &y_buf, *m, *k); }
+        cmd.commit(); cmd.wait_until_completed();
+    }
+    let t0 = Instant::now();
+    for _ in 0..n_fused {
+        let cmd = gpu.queue.new_command_buffer();
+        for (i, (m, k)) in dims.iter().enumerate() { gpu.encode_matvec(cmd, &weight_bufs[i], &x_buf, &y_buf, *m, *k); }
+        cmd.commit(); cmd.wait_until_completed();
+    }
+    let v1_ms = (t0.elapsed().as_secs_f64() / n_fused as f64) * 1000.0;
+
+    // v2: ushort8 + shared memory
+    for _ in 0..5 {
+        let cmd = gpu.queue.new_command_buffer();
+        for (i, (m, k)) in dims.iter().enumerate() { gpu.encode_matvec_v2(cmd, &weight_bufs[i], &x_buf, &y_buf, *m, *k); }
+        cmd.commit(); cmd.wait_until_completed();
+    }
+    let t0 = Instant::now();
+    for _ in 0..n_fused {
+        let cmd = gpu.queue.new_command_buffer();
+        for (i, (m, k)) in dims.iter().enumerate() { gpu.encode_matvec_v2(cmd, &weight_bufs[i], &x_buf, &y_buf, *m, *k); }
+        cmd.commit(); cmd.wait_until_completed();
+    }
+    let v2_ms = (t0.elapsed().as_secs_f64() / n_fused as f64) * 1000.0;
+
+    // v3: ushort4 + no shared memory
+    for _ in 0..5 {
+        let cmd = gpu.queue.new_command_buffer();
+        for (i, (m, k)) in dims.iter().enumerate() { gpu.encode_matvec_no_smem(cmd, &weight_bufs[i], &x_buf, &y_buf, *m, *k); }
+        cmd.commit(); cmd.wait_until_completed();
+    }
+    let t0 = Instant::now();
+    for _ in 0..n_fused {
+        let cmd = gpu.queue.new_command_buffer();
+        for (i, (m, k)) in dims.iter().enumerate() { gpu.encode_matvec_no_smem(cmd, &weight_bufs[i], &x_buf, &y_buf, *m, *k); }
+        cmd.commit(); cmd.wait_until_completed();
+    }
+    let v3_ms = (t0.elapsed().as_secs_f64() / n_fused as f64) * 1000.0;
+
+    println!("  v1 (ushort4+smem):    {:.3} ms/layer  {:.1} GB/s  {:.2}x from floor", v1_ms, (total_bytes as f64 / 1e9) / (v1_ms / 1000.0), v1_ms / fused_floor_ms);
+    println!("  v2 (ushort8+smem):    {:.3} ms/layer  {:.1} GB/s  {:.2}x from floor", v2_ms, (total_bytes as f64 / 1e9) / (v2_ms / 1000.0), v2_ms / fused_floor_ms);
+    println!("  v3 (ushort4+no_smem): {:.3} ms/layer  {:.1} GB/s  {:.2}x from floor", v3_ms, (total_bytes as f64 / 1e9) / (v3_ms / 1000.0), v3_ms / fused_floor_ms);
+    println!("  Raw BW floor:         {:.3} ms/layer", fused_floor_ms);
+
+    // === Summary ===
+    println!("\n--- Summary ---\n");
+    println!("  Raw device bandwidth: {:.1} GB/s", raw_bw_gbps);
+    let best_ms = v1_ms.min(v2_ms).min(v3_ms);
+    let best_name = if best_ms == v1_ms { "v1 (ushort4+smem)" } else if best_ms == v2_ms { "v2 (ushort8+smem)" } else { "v3 (no_smem)" };
+    let best_bw = (total_bytes as f64 / 1e9) / (best_ms / 1000.0);
+    println!("  Best kernel:          {} at {:.1} GB/s ({:.0}% of raw BW)", best_name, best_bw, (best_bw / raw_bw_gbps) * 100.0);
+    println!("  Projected 28-layer:   {:.1} ms (best) vs {:.1} ms (floor)", best_ms * 28.0, fused_floor_ms * 28.0);
+    println!("  Current decode:       ~58 ms/tok (slow 26ms + fast 29ms)");
+}
+
 fn run_bench_dac(export_dir: &PathBuf) {
     println!("=== bench-dac: DAC Codec Decoder Benchmark ===\n");
 
@@ -7491,8 +7781,8 @@ fn main() {
     let mut output = PathBuf::from("output.wav");
     let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
     let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
-    let mut max_tokens: usize = 200;
-    let mut temperature: f32 = 0.7;
+    let mut max_tokens: usize = 5000;
+    let mut temperature: f32 = 0.65;
     let mut top_k: usize = 256;
     let mut top_p: f32 = 0.8;
     let mut seed: u64 = 42;
@@ -7582,6 +7872,7 @@ fn main() {
             };
             run_generate(&config);
         }
+        "bench-bw" => run_bench_bw(&export_dir),
         "bench-dac" => run_bench_dac(&export_dir),
         "test-attn-offset" => test_attention_offset_equivalence(),
         "test-prefill-cache" => test_prefill_cache(&export_dir),
