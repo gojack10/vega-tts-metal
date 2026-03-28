@@ -38,13 +38,14 @@ cargo build --release
 ./target/release/verify-weights --checkpoint-dir ../checkpoints/openaudio-s1-mini --mode bench-dac
 ```
 
-## Current Performance (2026-03-27)
-- **Short-form: 11.0s** for 2.2s audio (was 145s, **13.2x speedup**)
+## Current Performance (2026-03-28)
+- **Short-form: ~8s** for 1.7s audio (was 145s, **18x speedup**)
 - **Long-form: 302s** for 81s audio (3.75x realtime)
-- Prefill: 2.5s (GPU) | Decode: 58ms/tok steady-state | DAC: 1.6s
-- Decode is GPU bandwidth-bound (bf16_matvec kernel 88% BW efficient)
+- Prefill: 2.5s (GPU) | Decode: ~45ms/tok steady-state (was 58ms) | DAC: 1.6s
+- Decode: bf16_matvec kernel at 99% BW efficiency (53 GB/s of 53.3 GB/s raw)
+- Batched command buffers: 1 GPU sync for all 28 slow layers, 1 sync per fast codebook
 - Prefill GEMM is GPU compute-bound (~40x from peak, next optimization target)
-- 13+ Metal kernels, GPU-resident KV caches, 1 sync/layer decode
+- 14+ Metal kernels, GPU-resident KV caches
 
 ## Critical Rules
 - NEVER use current fish-speech HEAD (v2.0.0/S2) inference code with s1-mini — it silently fails

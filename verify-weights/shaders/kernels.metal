@@ -512,8 +512,11 @@ kernel void bf16_matvec_v2(
 // =====================================================================
 // bf16_matvec_no_smem: No shared memory variant
 //
-// Tests if threadgroup barrier + shared memory is overhead.
 // Reads x directly from device memory (4-12 KB fits L2 cache).
+// Vectorized: 2×ushort4 weight loads + 2×float4 x loads per iteration
+// = 8 elements per lane per iteration, stride 256.
+// All dimensions in this model (1024, 2048, 3072) are multiples of 8,
+// so the main loop handles everything; remainder loop is for safety.
 // =====================================================================
 kernel void bf16_matvec_no_smem(
     device const ushort *W [[buffer(0)]],
@@ -534,14 +537,37 @@ kernel void bf16_matvec_no_smem(
 
     float acc = 0.0f;
 
-    uint k = simd_lid * 4;
-    for (; k + 3 < K; k += 32 * 4) {
-        ushort4 w_bits = *(device const ushort4 *)(w_row + k);
-        acc += bf16_to_f32(w_bits.x) * x[k]
-             + bf16_to_f32(w_bits.y) * x[k + 1]
-             + bf16_to_f32(w_bits.z) * x[k + 2]
-             + bf16_to_f32(w_bits.w) * x[k + 3];
+    // Main loop: 8 elements per lane per iteration
+    // 32 lanes × 8 elements = 256 elements per iteration across SIMD group
+    uint k = simd_lid * 8;
+    for (; k + 7 < K; k += 32 * 8) {
+        // Vectorized weight loads: 2 × ushort4 = 8 bf16 weights
+        ushort4 w0 = *(device const ushort4 *)(w_row + k);
+        ushort4 w1 = *(device const ushort4 *)(w_row + k + 4);
+        // Vectorized x loads: 2 × float4 = 8 f32 values
+        float4 x0 = *(device const float4 *)(x + k);
+        float4 x1 = *(device const float4 *)(x + k + 4);
+        // Accumulate dot products
+        acc += bf16_to_f32(w0.x) * x0.x
+             + bf16_to_f32(w0.y) * x0.y
+             + bf16_to_f32(w0.z) * x0.z
+             + bf16_to_f32(w0.w) * x0.w
+             + bf16_to_f32(w1.x) * x1.x
+             + bf16_to_f32(w1.y) * x1.y
+             + bf16_to_f32(w1.z) * x1.z
+             + bf16_to_f32(w1.w) * x1.w;
     }
+    // Remainder: 4 elements
+    if (k + 3 < K) {
+        ushort4 w_bits = *(device const ushort4 *)(w_row + k);
+        float4 xv = *(device const float4 *)(x + k);
+        acc += bf16_to_f32(w_bits.x) * xv.x
+             + bf16_to_f32(w_bits.y) * xv.y
+             + bf16_to_f32(w_bits.z) * xv.z
+             + bf16_to_f32(w_bits.w) * xv.w;
+        k += 4;
+    }
+    // Scalar remainder (for dimensions not divisible by 4)
     for (; k < K; k += 32) {
         if (k < K) {
             acc += bf16_to_f32(w_row[k]) * x[k];

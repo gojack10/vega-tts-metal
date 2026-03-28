@@ -3168,6 +3168,7 @@ struct FastDecodeScratch {
     gate_up_buf: metal::Buffer,     // [FAST_INTERMEDIATE_SIZE]
     ffn_out_buf: metal::Buffer,     // [FAST_DIM]
     output_buf: metal::Buffer,      // [FAST_DIM]
+    logits_buf: metal::Buffer,      // [CODEBOOK_SIZE] for output projection
 }
 
 impl FastDecodeScratch {
@@ -3189,6 +3190,7 @@ impl FastDecodeScratch {
             gate_up_buf: gpu.alloc_buffer((FAST_INTERMEDIATE_SIZE * 4) as u64),
             ffn_out_buf: gpu.alloc_buffer((FAST_DIM * 4) as u64),
             output_buf: gpu.alloc_buffer((FAST_DIM * 4) as u64),
+            logits_buf: gpu.alloc_buffer((CODEBOOK_SIZE * 4) as u64),
         }
     }
 }
@@ -3352,6 +3354,160 @@ fn run_fast_layer_step_gpu(
     }
 
     result
+}
+
+/// Run all 4 fast layers in a SINGLE command buffer, optionally followed by
+/// output projection (rms_norm + matvec for logits).
+/// Returns the output hidden state as f32 vec.
+/// If `output_w` and `output_norm_w` are provided, also computes logits and returns them via the logits_buf.
+fn run_fast_decode_all_layers_gpu(
+    gpu: &GpuContext,
+    x: &[f32],
+    fast_gpu_layers: &[GpuFastLayerWeights],
+    freqs_cis_at_pos: &[f32],
+    kv_caches: &mut [GpuFastKvCache],
+    pos: usize,
+    scratch: &FastDecodeScratch,
+    decode_step: usize,
+    // Optional output projection (for codebooks 1-9)
+    output_norm_w: Option<&metal::Buffer>,
+    output_w: Option<&metal::Buffer>,
+) -> Vec<f32> {
+    let fast_qkv_size = FAST_N_HEAD * FAST_HEAD_DIM + 2 * FAST_N_LOCAL_HEADS * FAST_HEAD_DIM;
+    let q_size = FAST_N_HEAD * FAST_HEAD_DIM;
+    let kv_size = FAST_N_LOCAL_HEADS * FAST_HEAD_DIM;
+
+    // Write initial input and freqs
+    SlowDecodeScratch::write_to_buf(&scratch.x_buf, x);
+    SlowDecodeScratch::write_to_buf(&scratch.freqs_buf, freqs_cis_at_pos);
+
+    let gqa_ratio = (FAST_N_HEAD / FAST_N_LOCAL_HEADS) as u32;
+    let scale = 1.0 / (FAST_HEAD_DIM as f32).sqrt();
+
+    let cmd = gpu.queue.new_command_buffer();
+
+    for layer_idx in 0..N_FAST_LAYERS {
+        let gw = &fast_gpu_layers[layer_idx];
+        let kv_cache = &mut kv_caches[layer_idx];
+        let kv_len = pos + 1;
+
+        // Op 1: RMSNorm
+        gpu.encode_rms_norm(cmd, &scratch.x_buf, &gw.attn_norm_w, &scratch.x_norm_buf, 1, FAST_DIM as u32, NORM_EPS);
+
+        // Op 2: QKV matvec
+        gpu.encode_matvec(cmd, &gw.wqkv, &scratch.x_norm_buf, &scratch.qkv_buf, fast_qkv_size as u32, FAST_DIM as u32);
+
+        // Op 3: Q RoPE
+        {
+            let half_dim = FAST_HEAD_DIM as u32 / 2;
+            let total = 1u32 * FAST_N_HEAD as u32 * half_dim;
+            let seq_len_val: u32 = 1;
+            let n_heads_val: u32 = FAST_N_HEAD as u32;
+            let head_dim_val: u32 = FAST_HEAD_DIM as u32;
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&gpu.rope_pipeline);
+            enc.set_buffer(0, Some(&scratch.qkv_buf), 0);
+            enc.set_buffer(1, Some(&scratch.freqs_buf), 0);
+            enc.set_buffer(2, Some(&scratch.q_rope_buf), 0);
+            enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &seq_len_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &n_heads_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(5, std::mem::size_of::<u32>() as u64, &head_dim_val as *const u32 as *const std::ffi::c_void);
+            let threads_per_group = std::cmp::min(total as u64, 256);
+            let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+            enc.dispatch_thread_groups(metal::MTLSize::new(num_groups, 1, 1), metal::MTLSize::new(threads_per_group, 1, 1));
+            enc.end_encoding();
+        }
+
+        // Op 4: K RoPE
+        {
+            let half_dim = FAST_HEAD_DIM as u32 / 2;
+            let total = 1u32 * FAST_N_LOCAL_HEADS as u32 * half_dim;
+            let seq_len_val: u32 = 1;
+            let n_heads_val: u32 = FAST_N_LOCAL_HEADS as u32;
+            let head_dim_val: u32 = FAST_HEAD_DIM as u32;
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&gpu.rope_pipeline);
+            enc.set_buffer(0, Some(&scratch.qkv_buf), (q_size * 4) as u64);
+            enc.set_buffer(1, Some(&scratch.freqs_buf), 0);
+            enc.set_buffer(2, Some(&scratch.k_rope_buf), 0);
+            enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &seq_len_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &n_heads_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(5, std::mem::size_of::<u32>() as u64, &head_dim_val as *const u32 as *const std::ffi::c_void);
+            let threads_per_group = std::cmp::min(total as u64, 256);
+            let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+            enc.dispatch_thread_groups(metal::MTLSize::new(num_groups, 1, 1), metal::MTLSize::new(threads_per_group, 1, 1));
+            enc.end_encoding();
+        }
+
+        // Op 5: Scatter K/V
+        gpu.encode_scatter_kv(
+            cmd,
+            &scratch.k_rope_buf, 0,
+            &scratch.qkv_buf, ((q_size + kv_size) * 4) as u64,
+            &kv_cache.k_buf, &kv_cache.v_buf,
+            FAST_N_LOCAL_HEADS as u32, FAST_HEAD_DIM as u32, NUM_CODEBOOKS as u32, pos as u32,
+        );
+
+        // Op 6: Attention
+        gpu.encode_attention(
+            cmd, &scratch.q_rope_buf, &kv_cache.k_buf, &kv_cache.v_buf, &scratch.attn_out_buf,
+            FAST_N_HEAD as u32, FAST_N_LOCAL_HEADS as u32, FAST_HEAD_DIM as u32,
+            kv_len as u32, NUM_CODEBOOKS as u32, scale, gqa_ratio,
+        );
+
+        // Op 7: wo matvec
+        gpu.encode_matvec(cmd, &gw.wo, &scratch.attn_out_buf, &scratch.proj_buf, FAST_DIM as u32, (FAST_N_HEAD * FAST_HEAD_DIM) as u32);
+
+        // Op 8: Residual add
+        gpu.encode_add(cmd, &scratch.x_buf, &scratch.proj_buf, &scratch.h_buf, FAST_DIM as u32);
+
+        // Op 9: FFN RMSNorm
+        gpu.encode_rms_norm(cmd, &scratch.h_buf, &gw.ffn_norm_w, &scratch.h_norm_buf, 1, FAST_DIM as u32, NORM_EPS);
+
+        // Op 10: Gate matvec
+        gpu.encode_matvec(cmd, &gw.w1, &scratch.h_norm_buf, &scratch.gate_buf, FAST_INTERMEDIATE_SIZE as u32, FAST_DIM as u32);
+
+        // Op 11: Up matvec
+        gpu.encode_matvec(cmd, &gw.w3, &scratch.h_norm_buf, &scratch.up_buf, FAST_INTERMEDIATE_SIZE as u32, FAST_DIM as u32);
+
+        // Op 12: SiLU*mul
+        gpu.encode_silu_mul(cmd, &scratch.gate_buf, &scratch.up_buf, &scratch.gate_up_buf, FAST_INTERMEDIATE_SIZE as u32);
+
+        // Op 13: Down matvec
+        gpu.encode_matvec(cmd, &gw.w2, &scratch.gate_up_buf, &scratch.ffn_out_buf, FAST_DIM as u32, FAST_INTERMEDIATE_SIZE as u32);
+
+        // Op 14: Residual add
+        gpu.encode_add(cmd, &scratch.h_buf, &scratch.ffn_out_buf, &scratch.output_buf, FAST_DIM as u32);
+
+        // Between layers: blit copy output_buf -> x_buf
+        if layer_idx < N_FAST_LAYERS - 1 {
+            let blit = cmd.new_blit_command_encoder();
+            blit.copy_from_buffer(
+                &scratch.output_buf, 0,
+                &scratch.x_buf, 0,
+                (FAST_DIM * std::mem::size_of::<f32>()) as u64,
+            );
+            blit.end_encoding();
+        }
+    }
+
+    // Optional: fused output projection (rms_norm + matvec for logits)
+    if let (Some(norm_w), Some(out_w)) = (output_norm_w, output_w) {
+        // RMSNorm on the final hidden state (output_buf -> h_norm_buf)
+        gpu.encode_rms_norm(cmd, &scratch.output_buf, norm_w, &scratch.h_norm_buf, 1, FAST_DIM as u32, NORM_EPS);
+        // Output projection matvec (h_norm -> logits)
+        gpu.encode_matvec(cmd, out_w, &scratch.h_norm_buf, &scratch.logits_buf, CODEBOOK_SIZE as u32, FAST_DIM as u32);
+    }
+
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    // Read back logits if output projection was done, otherwise read hidden state
+    if output_norm_w.is_some() {
+        gpu.read_f32(&scratch.logits_buf, CODEBOOK_SIZE)
+    } else {
+        gpu.read_f32(&scratch.output_buf, FAST_DIM)
+    }
 }
 
 fn run_t5(export_dir: &PathBuf) {
@@ -5611,7 +5767,7 @@ fn run_bench_bw(export_dir: &PathBuf) {
     let best_bw = (total_bytes as f64 / 1e9) / (best_ms / 1000.0);
     println!("  Best kernel:          {} at {:.1} GB/s ({:.0}% of raw BW)", best_name, best_bw, (best_bw / raw_bw_gbps) * 100.0);
     println!("  Projected 28-layer:   {:.1} ms (best) vs {:.1} ms (floor)", best_ms * 28.0, fused_floor_ms * 28.0);
-    println!("  Current decode:       ~58 ms/tok (slow 26ms + fast 29ms)");
+    println!("  Current decode:       ~45 ms/tok (slow 17ms + fast 25ms, batched cmd buffers)");
 }
 
 fn run_bench_dac(export_dir: &PathBuf) {
@@ -6494,6 +6650,201 @@ fn run_slow_layer_step_gpu(
             layer_idx,
             t1.duration_since(t0).as_secs_f64() * 1000.0,
             t2.duration_since(t_encode_start).as_secs_f64() * 1000.0,
+            t3.duration_since(t2).as_secs_f64() * 1000.0,
+            t4.duration_since(t3).as_secs_f64() * 1000.0,
+            t4.duration_since(t0).as_secs_f64() * 1000.0,
+        );
+    }
+
+    result
+}
+
+/// Run ALL 28 slow transformer layers in a SINGLE command buffer.
+/// Eliminates 27 GPU syncs per token by encoding all layers before committing.
+/// Between layers, a blit copy transfers output_buf -> x_buf.
+fn run_slow_decode_all_layers_gpu(
+    gpu: &GpuContext,
+    x: &[f32],
+    gpu_layers: &[GpuLayerWeights],
+    freqs_cis_at_pos: &[f32],
+    kv_caches: &mut [GpuSlowKvCache],
+    scratch: &SlowDecodeScratch,
+    decode_step: usize,
+) -> Vec<f32> {
+    let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM;
+    let q_size = N_HEAD * HEAD_DIM;
+    let kv_size = N_LOCAL_HEADS * HEAD_DIM;
+
+    let t0 = std::time::Instant::now();
+
+    // Write initial input and freqs to scratch buffers
+    SlowDecodeScratch::write_to_buf(&scratch.x_buf, x);
+    SlowDecodeScratch::write_to_buf(&scratch.freqs_buf, freqs_cis_at_pos);
+
+    let t1 = std::time::Instant::now();
+
+    let gqa_ratio = (N_HEAD / N_LOCAL_HEADS) as u32;
+    let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+
+    // === SINGLE command buffer for ALL 28 layers ===
+    let cmd = gpu.queue.new_command_buffer();
+
+    for layer_idx in 0..N_LAYERS {
+        let gw = &gpu_layers[layer_idx];
+        let kv_cache = &mut kv_caches[layer_idx];
+
+        let pos = kv_cache.len;
+        let kv_len = pos + 1;
+        kv_cache.len = kv_len;
+
+        // Op 1: RMSNorm (x -> x_norm)
+        gpu.encode_rms_norm(cmd, &scratch.x_buf, &gw.attn_norm_w, &scratch.x_norm_buf, 1, DIM as u32, NORM_EPS);
+
+        // Op 2: QKV matvec
+        gpu.encode_matvec(cmd, &gw.wqkv, &scratch.x_norm_buf, &scratch.qkv_buf, qkv_out_size as u32, DIM as u32);
+
+        // Op 3: Per-head RMSNorm on Q
+        {
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&gpu.per_head_rms_norm_pipeline);
+            enc.set_buffer(0, Some(&scratch.qkv_buf), 0);
+            enc.set_buffer(1, Some(&gw.q_norm_w_gpu), 0);
+            enc.set_buffer(2, Some(&scratch.q_normed_buf), 0);
+            let head_dim_val = HEAD_DIM as u32;
+            let eps_val = NORM_EPS;
+            enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &head_dim_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, std::mem::size_of::<f32>() as u64, &eps_val as *const f32 as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(metal::MTLSize::new(N_HEAD as u64, 1, 1), metal::MTLSize::new(256, 1, 1));
+            enc.end_encoding();
+        }
+
+        // Op 4: Per-head RMSNorm on K
+        {
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&gpu.per_head_rms_norm_pipeline);
+            enc.set_buffer(0, Some(&scratch.qkv_buf), (q_size * 4) as u64);
+            enc.set_buffer(1, Some(&gw.k_norm_w_gpu), 0);
+            enc.set_buffer(2, Some(&scratch.k_normed_buf), 0);
+            let head_dim_val = HEAD_DIM as u32;
+            let eps_val = NORM_EPS;
+            enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &head_dim_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, std::mem::size_of::<f32>() as u64, &eps_val as *const f32 as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(metal::MTLSize::new(N_LOCAL_HEADS as u64, 1, 1), metal::MTLSize::new(256, 1, 1));
+            enc.end_encoding();
+        }
+
+        // Op 5: Q RoPE
+        {
+            let half_dim = HEAD_DIM as u32 / 2;
+            let total = 1u32 * N_HEAD as u32 * half_dim;
+            let seq_len_val: u32 = 1;
+            let n_heads_val: u32 = N_HEAD as u32;
+            let head_dim_val: u32 = HEAD_DIM as u32;
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&gpu.rope_pipeline);
+            enc.set_buffer(0, Some(&scratch.q_normed_buf), 0);
+            enc.set_buffer(1, Some(&scratch.freqs_buf), 0);
+            enc.set_buffer(2, Some(&scratch.q_rope_buf), 0);
+            enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &seq_len_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &n_heads_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(5, std::mem::size_of::<u32>() as u64, &head_dim_val as *const u32 as *const std::ffi::c_void);
+            let threads_per_group = std::cmp::min(total as u64, 256);
+            let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+            enc.dispatch_thread_groups(metal::MTLSize::new(num_groups, 1, 1), metal::MTLSize::new(threads_per_group, 1, 1));
+            enc.end_encoding();
+        }
+
+        // Op 6: K RoPE
+        {
+            let half_dim = HEAD_DIM as u32 / 2;
+            let total = 1u32 * N_LOCAL_HEADS as u32 * half_dim;
+            let seq_len_val: u32 = 1;
+            let n_heads_val: u32 = N_LOCAL_HEADS as u32;
+            let head_dim_val: u32 = HEAD_DIM as u32;
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&gpu.rope_pipeline);
+            enc.set_buffer(0, Some(&scratch.k_normed_buf), 0);
+            enc.set_buffer(1, Some(&scratch.freqs_buf), 0);
+            enc.set_buffer(2, Some(&scratch.k_rope_buf), 0);
+            enc.set_bytes(3, std::mem::size_of::<u32>() as u64, &seq_len_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &n_heads_val as *const u32 as *const std::ffi::c_void);
+            enc.set_bytes(5, std::mem::size_of::<u32>() as u64, &head_dim_val as *const u32 as *const std::ffi::c_void);
+            let threads_per_group = std::cmp::min(total as u64, 256);
+            let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+            enc.dispatch_thread_groups(metal::MTLSize::new(num_groups, 1, 1), metal::MTLSize::new(threads_per_group, 1, 1));
+            enc.end_encoding();
+        }
+
+        // Op 7: Scatter K/V into KV cache
+        gpu.encode_scatter_kv(
+            cmd,
+            &scratch.k_rope_buf, 0,
+            &scratch.qkv_buf, ((q_size + kv_size) * 4) as u64,
+            &kv_cache.k_buf, &kv_cache.v_buf,
+            N_LOCAL_HEADS as u32, HEAD_DIM as u32, kv_cache.max_seq as u32, pos as u32,
+        );
+
+        // Op 8: Attention
+        gpu.encode_attention(
+            cmd, &scratch.q_rope_buf, &kv_cache.k_buf, &kv_cache.v_buf, &scratch.attn_out_buf,
+            N_HEAD as u32, N_LOCAL_HEADS as u32, HEAD_DIM as u32,
+            kv_len as u32, kv_cache.max_seq as u32, scale, gqa_ratio,
+        );
+
+        // Op 9: wo matvec
+        gpu.encode_matvec(cmd, &gw.wo, &scratch.attn_out_buf, &scratch.proj_buf, DIM as u32, (N_HEAD * HEAD_DIM) as u32);
+
+        // Op 10: Residual add (x + proj -> h)
+        gpu.encode_add(cmd, &scratch.x_buf, &scratch.proj_buf, &scratch.h_buf, DIM as u32);
+
+        // Op 11: FFN RMSNorm
+        gpu.encode_rms_norm(cmd, &scratch.h_buf, &gw.ffn_norm_w, &scratch.h_norm_buf, 1, DIM as u32, NORM_EPS);
+
+        // Op 12: Gate matvec
+        gpu.encode_matvec(cmd, &gw.w1, &scratch.h_norm_buf, &scratch.gate_buf, INTERMEDIATE_SIZE as u32, DIM as u32);
+
+        // Op 13: Up matvec
+        gpu.encode_matvec(cmd, &gw.w3, &scratch.h_norm_buf, &scratch.up_buf, INTERMEDIATE_SIZE as u32, DIM as u32);
+
+        // Op 14: SiLU*mul
+        gpu.encode_silu_mul(cmd, &scratch.gate_buf, &scratch.up_buf, &scratch.gate_up_buf, INTERMEDIATE_SIZE as u32);
+
+        // Op 15: Down matvec
+        gpu.encode_matvec(cmd, &gw.w2, &scratch.gate_up_buf, &scratch.ffn_out_buf, DIM as u32, INTERMEDIATE_SIZE as u32);
+
+        // Op 16: Final residual add (h + ffn_out -> output)
+        gpu.encode_add(cmd, &scratch.h_buf, &scratch.ffn_out_buf, &scratch.output_buf, DIM as u32);
+
+        // Between layers: blit copy output_buf -> x_buf for next layer's input
+        if layer_idx < N_LAYERS - 1 {
+            let blit = cmd.new_blit_command_encoder();
+            blit.copy_from_buffer(
+                &scratch.output_buf, 0,
+                &scratch.x_buf, 0,
+                (DIM * std::mem::size_of::<f32>()) as u64,
+            );
+            blit.end_encoding();
+        }
+    }
+
+    let t2 = std::time::Instant::now();
+
+    // SINGLE commit + wait for all 28 layers (16 ops each + 27 blit copies)
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let t3 = std::time::Instant::now();
+
+    let result = gpu.read_f32(&scratch.output_buf, DIM);
+
+    let t4 = std::time::Instant::now();
+
+    if decode_step == 0 {
+        println!(
+            "  [slow ALL {:2} layers] upload={:.3}ms encode={:.3}ms gpu_wait={:.3}ms readback={:.3}ms total={:.3}ms",
+            N_LAYERS,
+            t1.duration_since(t0).as_secs_f64() * 1000.0,
+            t2.duration_since(t1).as_secs_f64() * 1000.0,
             t3.duration_since(t2).as_secs_f64() * 1000.0,
             t4.duration_since(t3).as_secs_f64() * 1000.0,
             t4.duration_since(t0).as_secs_f64() * 1000.0,
@@ -7729,40 +8080,33 @@ fn run_generate(config: &GenerateConfig) {
 
             let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
 
-            let mut fast_h = last_hidden.clone();
-            for layer_idx in 0..N_FAST_LAYERS {
-                let freq_slice: Vec<f32> = fast_freqs_cis
-                    .slice(s![0..1, .., ..])
-                    .iter()
-                    .cloned()
-                    .collect();
-                fast_h = run_fast_layer_step_gpu(
-                    &gpu, &fast_h, &fast_gpu_layers[layer_idx], &freq_slice,
-                    &mut fast_kv_caches[layer_idx], 0, &fast_scratch, layer_idx, step,
-                );
-            }
+            // Codebook 0: run 4 fast layers (no output projection needed)
+            let freq_slice_0: Vec<f32> = fast_freqs_cis
+                .slice(s![0..1, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+            let _fast_h = run_fast_decode_all_layers_gpu(
+                &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
+                &mut fast_kv_caches, 0, &fast_scratch, step,
+                None, None,
+            );
 
             let mut codebook_indices: Vec<i64> = vec![codebook_0];
             for codebook_idx in 1..NUM_CODEBOOKS {
                 let prev_token = *codebook_indices.last().unwrap() as usize;
                 let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
-                let mut fast_h = emb;
                 let freq_slice: Vec<f32> = fast_freqs_cis
                     .slice(s![codebook_idx..codebook_idx + 1, .., ..])
                     .iter()
                     .cloned()
                     .collect();
-                for layer_idx in 0..N_FAST_LAYERS {
-                    fast_h = run_fast_layer_step_gpu(
-                        &gpu, &fast_h, &fast_gpu_layers[layer_idx], &freq_slice,
-                        &mut fast_kv_caches[layer_idx], codebook_idx, &fast_scratch, layer_idx, step,
-                    );
-                }
-                let h_buf = gpu.upload_f32(&fast_h);
-                let h_normed_buf = gpu.alloc_buffer((FAST_DIM * 4) as u64);
-                gpu.gpu_rms_norm(&h_buf, &fast_norm_w_buf, &h_normed_buf, 1, FAST_DIM as u32, NORM_EPS);
-                let h_normed = gpu.read_f32(&h_normed_buf, FAST_DIM);
-                let fast_logits = gpu.matvec_f32(&fast_output_buf, &h_normed, CODEBOOK_SIZE, FAST_DIM);
+                // Batched: 4 fast layers + rms_norm + output projection in ONE command buffer
+                let fast_logits = run_fast_decode_all_layers_gpu(
+                    &gpu, &emb, &fast_gpu_layers, &freq_slice,
+                    &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
+                    Some(&fast_norm_w_buf), Some(&fast_output_buf),
+                );
                 let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng);
                 codebook_indices.push(token as i64);
             }
@@ -7798,14 +8142,11 @@ fn run_generate(config: &GenerateConfig) {
                 .iter()
                 .cloned()
                 .collect();
-            let mut h = new_embedding;
-            for layer_idx in 0..N_LAYERS {
-                h = run_slow_layer_step_gpu(
-                    &gpu, &h, &gpu_layers[layer_idx], &freqs_at_pos,
-                    &mut slow_kv_caches[layer_idx], &slow_scratch, layer_idx, step,
-                );
-            }
-            last_hidden = h;
+            // All 28 slow layers in a SINGLE GPU command buffer (1 sync instead of 28)
+            last_hidden = run_slow_decode_all_layers_gpu(
+                &gpu, &new_embedding, &gpu_layers, &freqs_at_pos,
+                &mut slow_kv_caches, &slow_scratch, step,
+            );
 
             let h_buf = gpu.upload_f32(&last_hidden);
             let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
