@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // =====================================================================
@@ -573,62 +574,145 @@ kernel void bf16_gemm(
     constant uint &M [[buffer(3)]],
     constant uint &K [[buffer(4)]],
     constant uint &N [[buffer(5)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
-    uint2 tid_in_tg [[thread_position_in_threadgroup]]
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint thread_idx [[thread_index_in_threadgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]]
 ) {
-    // Tile dimensions
-    constexpr uint TILE_M = 16;
-    constexpr uint TILE_N = 16;
-    constexpr uint TILE_K = 16;
+    // ── Tile dimensions ──
+    constexpr uint BM = 64;
+    constexpr uint BN = 64;
+    constexpr uint BK = 16;
+    constexpr uint WM = 2;   // SIMD groups along M
+    constexpr uint WN = 2;   // SIMD groups along N
+    // Each SIMD group computes (BM/8/WM) × (BN/8/WN) = 4×4 grid of 8×8 tiles
+    constexpr uint TM = BM / (8 * WM);  // 4
+    constexpr uint TN = BN / (8 * WN);  // 4
 
-    // Global row/col this thread is responsible for
-    uint row = tg_id.y * TILE_M + tid_in_tg.y;
-    uint col = tg_id.x * TILE_N + tid_in_tg.x;
+    // ── Threadgroup base in output matrix ──
+    uint tg_row = tg_id.y * BM;   // base M row for this threadgroup
+    uint tg_col = tg_id.x * BN;   // base N col for this threadgroup
 
-    // Shared memory tiles
-    threadgroup float As[TILE_M][TILE_K];
-    threadgroup float Bs[TILE_N][TILE_K];
+    // ── SIMD group position in 2×2 grid ──
+    uint wm = simd_group_id / WN;   // 0 or 1  (along M)
+    uint wn = simd_group_id % WN;   // 0 or 1  (along N)
 
-    float acc = 0.0f;
+    // ── Shared memory: As[BM][BK] and Bs[BN][BK] stored as half ──
+    threadgroup half As[BM * BK];   // BM rows × BK cols
+    threadgroup half Bs[BN * BK];   // BN rows × BK cols
 
-    uint num_k_tiles = (K + TILE_K - 1) / TILE_K;
+    // ── Accumulators: 4×4 grid of 8×8 float tiles ──
+    simdgroup_float8x8 acc[TM][TN];
+    for (uint i = 0; i < TM; i++) {
+        for (uint j = 0; j < TN; j++) {
+            acc[i][j] = simdgroup_float8x8(0);
+        }
+    }
 
+    // ── Number of K tiles ──
+    uint num_k_tiles = (K + BK - 1) / BK;
+
+    // ── Main K-loop ──
     for (uint kt = 0; kt < num_k_tiles; kt++) {
-        uint k_base = kt * TILE_K;
+        uint k_base = kt * BK;
 
-        // Load A tile: As[tid_in_tg.y][tid_in_tg.x] = A[row, k_base + tid_in_tg.x]
-        uint a_k = k_base + tid_in_tg.x;
-        if (row < M && a_k < K) {
-            As[tid_in_tg.y][tid_in_tg.x] = A[(uint64_t)row * K + a_k];
-        } else {
-            As[tid_in_tg.y][tid_in_tg.x] = 0.0f;
+        // ── Cooperative load of A[BM × BK] into shared memory ──
+        // 128 threads, BM*BK = 64*16 = 1024 elements, 8 elements per thread
+        for (uint idx = thread_idx; idx < BM * BK; idx += 128) {
+            uint row = idx / BK;
+            uint col = idx % BK;
+            uint global_row = tg_row + row;
+            uint global_col = k_base + col;
+            if (global_row < M && global_col < K) {
+                As[row * BK + col] = half(A[(uint64_t)global_row * K + global_col]);
+            } else {
+                As[row * BK + col] = half(0.0f);
+            }
         }
 
-        // Load B tile: Bs[tid_in_tg.y][tid_in_tg.x] = B[col_for_this_thread, k_base + tid_in_tg.x]
-        // tid_in_tg.y indexes the N-tile dimension here (which row of B to load)
-        uint b_n = tg_id.x * TILE_N + tid_in_tg.y;
-        uint b_k = k_base + tid_in_tg.x;
-        if (b_n < N && b_k < K) {
-            Bs[tid_in_tg.y][tid_in_tg.x] = bf16_to_f32(B[(uint64_t)b_n * K + b_k]);
-        } else {
-            Bs[tid_in_tg.y][tid_in_tg.x] = 0.0f;
+        // ── Cooperative load of B[BN × BK] into shared memory ──
+        // B is [N, K] bf16 stored as ushort. Convert bf16 -> f32 -> half.
+        for (uint idx = thread_idx; idx < BN * BK; idx += 128) {
+            uint row = idx / BK;
+            uint col = idx % BK;
+            uint global_row = tg_col + row;
+            uint global_col = k_base + col;
+            if (global_row < N && global_col < K) {
+                ushort raw = B[(uint64_t)global_row * K + global_col];
+                float f = as_type<float>(uint(raw) << 16);
+                Bs[row * BK + col] = half(f);
+            } else {
+                Bs[row * BK + col] = half(0.0f);
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Accumulate: dot product of A row and B column in shared memory
-        // C[row, col] += sum_k As[tid_in_tg.y][k] * Bs[col_within_tile][k]
-        uint k_limit = min(TILE_K, K - k_base);
-        for (uint k = 0; k < k_limit; k++) {
-            acc += As[tid_in_tg.y][k] * Bs[tid_in_tg.x][k];
+        // ── SIMD group matrix multiply ──
+        // This SIMD group handles rows [wm*32 .. wm*32+31] and cols [wn*32 .. wn*32+31]
+        // of the output tile, as a 4×4 grid of 8×8 sub-tiles.
+        //
+        // For each k-step of 8 within BK (2 steps for BK=16):
+        //   Load A sub-tiles from As and B sub-tiles from Bs, multiply-accumulate.
+        uint sm_row_base = wm * (BM / WM);  // wm * 32
+        uint sm_col_base = wn * (BN / WN);  // wn * 32
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            // Load 4 A operand tiles: rows [sm_row_base + i*8 .. +7], cols [kk..kk+7]
+            simdgroup_half8x8 a_tile[TM];
+            for (uint i = 0; i < TM; i++) {
+                simdgroup_load(a_tile[i], As + (sm_row_base + i * 8) * BK + kk, BK);
+            }
+            // Load 4 B operand tiles: rows [sm_col_base + j*8 .. +7], cols [kk..kk+7]
+            // B is stored as Bs[n][k]. We need C[m,n] = A[m,k] * B[n,k] = A * B^T.
+            // Load B transposed so simdgroup_multiply_accumulate computes A * B^T.
+            simdgroup_half8x8 b_tile[TN];
+            for (uint j = 0; j < TN; j++) {
+                simdgroup_load(b_tile[j], Bs + (sm_col_base + j * 8) * BK + kk, BK, ulong2(0, 0), true);
+            }
+
+            // Multiply-accumulate: acc[i][j] += a_tile[i] * b_tile[j]
+            for (uint i = 0; i < TM; i++) {
+                for (uint j = 0; j < TN; j++) {
+                    simdgroup_multiply_accumulate(acc[i][j], a_tile[i], b_tile[j], acc[i][j]);
+                }
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Write output
-    if (row < M && col < N) {
-        C[(uint64_t)row * N + col] = acc;
+    // ── Write results to C ──
+    // Use shared memory as scratch to store float results, then copy to device.
+    // Alternatively, store directly to device memory with bounds checking.
+    //
+    // Each SIMD group writes its 4×4 grid of 8×8 tiles to C[M, N].
+    // We use a threadgroup float scratch to stage results, then write to device.
+    threadgroup float Cs[BM * BN];
+
+    uint out_row_base = tg_row + wm * (BM / WM);
+    uint out_col_base = tg_col + wn * (BN / WN);
+
+    for (uint i = 0; i < TM; i++) {
+        for (uint j = 0; j < TN; j++) {
+            // Store 8×8 accumulator to threadgroup memory
+            uint local_row = wm * (BM / WM) + i * 8;
+            uint local_col = wn * (BN / WN) + j * 8;
+            simdgroup_store(acc[i][j], Cs + local_row * BN + local_col, BN);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Cooperative copy from threadgroup to device with bounds checking
+    for (uint idx = thread_idx; idx < BM * BN; idx += 128) {
+        uint row = idx / BN;
+        uint col = idx % BN;
+        uint global_row = tg_row + row;
+        uint global_col = tg_col + col;
+        if (global_row < M && global_col < N) {
+            C[(uint64_t)global_row * N + global_col] = Cs[row * BN + col];
+        }
     }
 }
 

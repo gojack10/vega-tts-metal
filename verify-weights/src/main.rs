@@ -2184,14 +2184,14 @@ impl GpuContext {
             std::mem::size_of::<u32>() as u64,
             &n as *const u32 as *const std::ffi::c_void,
         );
-        // 16×16 tiles: ceil(N/16) × ceil(M/16) threadgroups, 16×16 threads each
-        let tile_m: u64 = 16;
-        let tile_n: u64 = 16;
-        let num_groups_x = (n as u64 + tile_n - 1) / tile_n;
-        let num_groups_y = (m as u64 + tile_m - 1) / tile_m;
+        // simdgroup_matrix GEMM: 64×64 tiles, 128 threads (4 SIMD groups) per threadgroup
+        let bm: u64 = 64;
+        let bn: u64 = 64;
+        let num_groups_x = (n as u64 + bn - 1) / bn;
+        let num_groups_y = (m as u64 + bm - 1) / bm;
         enc.dispatch_thread_groups(
             metal::MTLSize::new(num_groups_x, num_groups_y, 1),
-            metal::MTLSize::new(tile_n, tile_m, 1),
+            metal::MTLSize::new(128, 1, 1),
         );
         enc.end_encoding();
     }
