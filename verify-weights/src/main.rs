@@ -1501,6 +1501,10 @@ struct GpuContext {
     bandwidth_test_pipeline: metal::ComputePipelineState,
     matvec_v2_pipeline: metal::ComputePipelineState,
     matvec_no_smem_pipeline: metal::ComputePipelineState,
+    gemm_pipeline: metal::ComputePipelineState,
+    prefill_attention_pipeline: metal::ComputePipelineState,
+    slice_qkv_pipeline: metal::ComputePipelineState,
+    bulk_scatter_kv_pipeline: metal::ComputePipelineState,
 }
 
 impl GpuContext {
@@ -1542,6 +1546,10 @@ impl GpuContext {
         let bandwidth_test_pipeline = make_pipeline("bandwidth_test");
         let matvec_v2_pipeline = make_pipeline("bf16_matvec_v2");
         let matvec_no_smem_pipeline = make_pipeline("bf16_matvec_no_smem");
+        let gemm_pipeline = make_pipeline("bf16_gemm");
+        let prefill_attention_pipeline = make_pipeline("prefill_causal_attention");
+        let slice_qkv_pipeline = make_pipeline("slice_qkv");
+        let bulk_scatter_kv_pipeline = make_pipeline("bulk_scatter_kv");
 
         GpuContext {
             device,
@@ -1557,6 +1565,10 @@ impl GpuContext {
             bandwidth_test_pipeline,
             matvec_v2_pipeline,
             matvec_no_smem_pipeline,
+            gemm_pipeline,
+            prefill_attention_pipeline,
+            slice_qkv_pipeline,
+            bulk_scatter_kv_pipeline,
         }
     }
 
@@ -2135,6 +2147,193 @@ impl GpuContext {
         enc.dispatch_thread_groups(
             metal::MTLSize::new(n_heads as u64, 1, 1),
             metal::MTLSize::new(256, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode bf16_gemm into an existing command buffer.
+    /// C[M, N] = A[M, K] × B^T[N, K]
+    /// A: f32 activations, B: bf16 weights (ushort), C: f32 output.
+    fn encode_gemm(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        a_buf: &metal::Buffer,
+        b_buf: &metal::Buffer,
+        c_buf: &metal::Buffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.gemm_pipeline);
+        enc.set_buffer(0, Some(a_buf), 0);
+        enc.set_buffer(1, Some(b_buf), 0);
+        enc.set_buffer(2, Some(c_buf), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<u32>() as u64,
+            &m as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<u32>() as u64,
+            &k as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<u32>() as u64,
+            &n as *const u32 as *const std::ffi::c_void,
+        );
+        // 16×16 tiles: ceil(N/16) × ceil(M/16) threadgroups, 16×16 threads each
+        let tile_m: u64 = 16;
+        let tile_n: u64 = 16;
+        let num_groups_x = (n as u64 + tile_n - 1) / tile_n;
+        let num_groups_y = (m as u64 + tile_m - 1) / tile_m;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups_x, num_groups_y, 1),
+            metal::MTLSize::new(tile_n, tile_m, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode prefill_causal_attention into an existing command buffer.
+    /// Q:  f32 [q_len, n_heads * head_dim]
+    /// K_cache, V_cache: f32 [n_kv_heads, max_seq, head_dim]
+    /// out: f32 [q_len, n_heads * head_dim]
+    /// q_offset: 0 for full causal, prefix_len for text-with-offset.
+    fn encode_prefill_attention(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        q_buf: &metal::Buffer,
+        k_cache: &metal::Buffer,
+        v_cache: &metal::Buffer,
+        out_buf: &metal::Buffer,
+        q_len: u32,
+        kv_len: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_seq: u32,
+        scale: f32,
+        q_offset: u32,
+    ) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.prefill_attention_pipeline);
+        enc.set_buffer(0, Some(q_buf), 0);
+        enc.set_buffer(1, Some(k_cache), 0);
+        enc.set_buffer(2, Some(v_cache), 0);
+        enc.set_buffer(3, Some(out_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<u32>() as u64,
+            &q_len as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<u32>() as u64,
+            &kv_len as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            6,
+            std::mem::size_of::<u32>() as u64,
+            &n_heads as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            7,
+            std::mem::size_of::<u32>() as u64,
+            &n_kv_heads as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            8,
+            std::mem::size_of::<u32>() as u64,
+            &head_dim as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            9,
+            std::mem::size_of::<u32>() as u64,
+            &max_seq as *const u32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            10,
+            std::mem::size_of::<f32>() as u64,
+            &scale as *const f32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(
+            11,
+            std::mem::size_of::<u32>() as u64,
+            &q_offset as *const u32 as *const std::ffi::c_void,
+        );
+        // One threadgroup per (query_position, query_head) pair
+        let num_groups = q_len as u64 * n_heads as u64;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(256, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode slice_qkv: de-interleave [seq_len, q_size+2*kv_size] into separate Q, K, V buffers.
+    fn encode_slice_qkv(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        qkv_buf: &metal::Buffer,
+        q_out: &metal::Buffer,
+        k_out: &metal::Buffer,
+        v_out: &metal::Buffer,
+        seq_len: u32,
+        q_size: u32,
+        kv_size: u32,
+    ) {
+        let total = seq_len * (q_size + 2 * kv_size);
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.slice_qkv_pipeline);
+        enc.set_buffer(0, Some(qkv_buf), 0);
+        enc.set_buffer(1, Some(q_out), 0);
+        enc.set_buffer(2, Some(k_out), 0);
+        enc.set_buffer(3, Some(v_out), 0);
+        enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &seq_len as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(5, std::mem::size_of::<u32>() as u64, &q_size as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(6, std::mem::size_of::<u32>() as u64, &kv_size as *const u32 as *const std::ffi::c_void);
+        let threads_per_group = std::cmp::min(total as u64, 256);
+        let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode bulk_scatter_kv: scatter prefill K/V from token-major into head-major KV cache.
+    fn encode_bulk_scatter_kv(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        k_src: &metal::Buffer,
+        v_src: &metal::Buffer,
+        k_cache: &metal::Buffer,
+        v_cache: &metal::Buffer,
+        seq_len: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_seq: u32,
+        start_pos: u32,
+    ) {
+        let total = seq_len * n_kv_heads * head_dim;
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.bulk_scatter_kv_pipeline);
+        enc.set_buffer(0, Some(k_src), 0);
+        enc.set_buffer(1, Some(v_src), 0);
+        enc.set_buffer(2, Some(k_cache), 0);
+        enc.set_buffer(3, Some(v_cache), 0);
+        enc.set_bytes(4, std::mem::size_of::<u32>() as u64, &seq_len as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(5, std::mem::size_of::<u32>() as u64, &n_kv_heads as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(6, std::mem::size_of::<u32>() as u64, &head_dim as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(7, std::mem::size_of::<u32>() as u64, &max_seq as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(8, std::mem::size_of::<u32>() as u64, &start_pos as *const u32 as *const std::ffi::c_void);
+        let threads_per_group = std::cmp::min(total as u64, 256);
+        let num_groups = (total as u64 + threads_per_group - 1) / threads_per_group;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(num_groups, 1, 1),
+            metal::MTLSize::new(threads_per_group, 1, 1),
         );
         enc.end_encoding();
     }
@@ -6061,6 +6260,47 @@ impl SlowDecodeScratch {
     }
 }
 
+struct PrefillScratch {
+    x_buf: metal::Buffer,           // [max_seq, 1024] f32
+    x_norm_buf: metal::Buffer,      // [max_seq, 1024] f32
+    qkv_buf: metal::Buffer,         // [max_seq, 4096] f32
+    q_buf: metal::Buffer,           // [max_seq, 2048] f32
+    k_buf: metal::Buffer,           // [max_seq, 1024] f32
+    v_buf: metal::Buffer,           // [max_seq, 1024] f32
+    attn_out_buf: metal::Buffer,    // [max_seq, 2048] f32 (n_heads * head_dim)
+    proj_buf: metal::Buffer,        // [max_seq, 1024] f32
+    h_buf: metal::Buffer,           // [max_seq, 1024] f32
+    h_norm_buf: metal::Buffer,      // [max_seq, 1024] f32
+    gate_buf: metal::Buffer,        // [max_seq, 3072] f32
+    up_buf: metal::Buffer,          // [max_seq, 3072] f32
+    ffn_out_buf: metal::Buffer,     // [max_seq, 1024] f32
+    output_buf: metal::Buffer,      // [max_seq, 1024] f32
+}
+
+impl PrefillScratch {
+    fn new(gpu: &GpuContext, max_seq_len: usize) -> Self {
+        let alloc = |size: usize| -> metal::Buffer {
+            gpu.alloc_buffer((size * 4) as u64)
+        };
+        PrefillScratch {
+            x_buf: alloc(max_seq_len * 1024),
+            x_norm_buf: alloc(max_seq_len * 1024),
+            qkv_buf: alloc(max_seq_len * 4096),
+            q_buf: alloc(max_seq_len * 2048),
+            k_buf: alloc(max_seq_len * 1024),
+            v_buf: alloc(max_seq_len * 1024),
+            attn_out_buf: alloc(max_seq_len * 2048),
+            proj_buf: alloc(max_seq_len * 1024),
+            h_buf: alloc(max_seq_len * 1024),
+            h_norm_buf: alloc(max_seq_len * 1024),
+            gate_buf: alloc(max_seq_len * 3072),
+            up_buf: alloc(max_seq_len * 3072),
+            ffn_out_buf: alloc(max_seq_len * 1024),
+            output_buf: alloc(max_seq_len * 1024),
+        }
+    }
+}
+
 /// Run one slow transformer layer for a single token position, using GPU-resident KV cache
 /// and pre-allocated scratch buffers.
 /// x: [1, DIM] as flat f32 (single token hidden state)
@@ -6703,6 +6943,226 @@ fn prefill_slow_layer_gpu_with_cache(
     &h + &ffn_out
 }
 
+/// All-GPU prefill for one slow transformer layer (reference prefix).
+/// All data stays on GPU — zero CPU readbacks.  Every operation is encoded
+/// into a single command buffer that is committed and waited on at the end.
+///
+/// input_buf / output_buf are [seq_len, DIM] f32 on GPU.
+/// After the call, output_buf contains the layer's output activations.
+#[allow(clippy::too_many_arguments)]
+fn prefill_slow_layer_gpu_metal(
+    gpu: &GpuContext,
+    input_buf: &metal::Buffer,
+    output_buf: &metal::Buffer,
+    gw: &GpuLayerWeights,
+    scratch: &PrefillScratch,
+    kv_cache: &mut GpuSlowKvCache,
+    freqs_buf: &metal::Buffer,
+    seq_len: u32,
+    _layer_idx: usize,
+) {
+    let n_heads = N_HEAD as u32;
+    let n_kv_heads = N_LOCAL_HEADS as u32;
+    let head_dim = HEAD_DIM as u32;
+    let dim = DIM as u32;
+    let intermediate = INTERMEDIATE_SIZE as u32;
+    let q_size = (N_HEAD * HEAD_DIM) as u32;         // 2048
+    let kv_size = (N_LOCAL_HEADS * HEAD_DIM) as u32;  // 1024
+    let max_seq = kv_cache.max_seq as u32;
+    let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
+
+    let cmd = gpu.queue.new_command_buffer();
+
+    // 1. RMSNorm: input[seq_len, 1024] -> x_norm[seq_len, 1024]
+    gpu.encode_rms_norm(cmd, input_buf, &gw.attn_norm_w, &scratch.x_norm_buf,
+                        seq_len, dim, NORM_EPS);
+
+    // 2. QKV GEMM: x_norm[seq_len, 1024] x wqkv[4096, 1024]^T -> qkv[seq_len, 4096]
+    gpu.encode_gemm(cmd, &scratch.x_norm_buf, &gw.wqkv, &scratch.qkv_buf,
+                    seq_len, dim, q_size + 2 * kv_size);
+
+    // 3. Slice QKV: qkv[seq_len, 4096] -> q[seq_len, 2048], k[seq_len, 1024], v[seq_len, 1024]
+    gpu.encode_slice_qkv(cmd, &scratch.qkv_buf, &scratch.q_buf, &scratch.k_buf, &scratch.v_buf,
+                         seq_len, q_size, kv_size);
+
+    // 4. Per-head RMSNorm on Q: treat as (seq_len * n_heads) heads of head_dim
+    gpu.encode_per_head_rms_norm(cmd, &scratch.q_buf, &gw.q_norm_w_gpu, &scratch.q_buf,
+                                 seq_len * n_heads, head_dim, NORM_EPS);
+
+    // 5. Per-head RMSNorm on K: treat as (seq_len * n_kv_heads) heads of head_dim
+    gpu.encode_per_head_rms_norm(cmd, &scratch.k_buf, &gw.k_norm_w_gpu, &scratch.k_buf,
+                                 seq_len * n_kv_heads, head_dim, NORM_EPS);
+
+    // 6. RoPE on Q: q[seq_len, 16, 128]
+    gpu.encode_rope(cmd, &scratch.q_buf, freqs_buf, &scratch.q_buf,
+                    seq_len, n_heads, head_dim);
+
+    // 7. RoPE on K: k[seq_len, 8, 128]
+    gpu.encode_rope(cmd, &scratch.k_buf, freqs_buf, &scratch.k_buf,
+                    seq_len, n_kv_heads, head_dim);
+
+    // 8. Bulk scatter K/V into cache at position 0
+    gpu.encode_bulk_scatter_kv(cmd, &scratch.k_buf, &scratch.v_buf,
+                               &kv_cache.k_buf, &kv_cache.v_buf,
+                               seq_len, n_kv_heads, head_dim, max_seq, 0);
+
+    // 9. Prefill causal attention (full self-attention, q_offset=0)
+    gpu.encode_prefill_attention(cmd, &scratch.q_buf,
+                                 &kv_cache.k_buf, &kv_cache.v_buf,
+                                 &scratch.attn_out_buf,
+                                 seq_len, seq_len, n_heads, n_kv_heads,
+                                 head_dim, max_seq, scale, 0);
+
+    // 10. Output projection: attn_out[seq_len, 2048] x wo[1024, 2048]^T -> proj[seq_len, 1024]
+    gpu.encode_gemm(cmd, &scratch.attn_out_buf, &gw.wo, &scratch.proj_buf,
+                    seq_len, q_size, dim);
+
+    // 11. Residual add: h = input + proj
+    gpu.encode_add(cmd, input_buf, &scratch.proj_buf, &scratch.h_buf,
+                   seq_len * dim);
+
+    // 12. FFN RMSNorm: h[seq_len, 1024] -> h_norm[seq_len, 1024]
+    gpu.encode_rms_norm(cmd, &scratch.h_buf, &gw.ffn_norm_w, &scratch.h_norm_buf,
+                        seq_len, dim, NORM_EPS);
+
+    // 13. Gate GEMM: h_norm[seq_len, 1024] x w1[3072, 1024]^T -> gate[seq_len, 3072]
+    gpu.encode_gemm(cmd, &scratch.h_norm_buf, &gw.w1, &scratch.gate_buf,
+                    seq_len, dim, intermediate);
+
+    // 14. Up GEMM: h_norm[seq_len, 1024] x w3[3072, 1024]^T -> up[seq_len, 3072]
+    gpu.encode_gemm(cmd, &scratch.h_norm_buf, &gw.w3, &scratch.up_buf,
+                    seq_len, dim, intermediate);
+
+    // 15. SiLU*mul: silu(gate) * up -> gate_buf (reuse gate_buf as output)
+    gpu.encode_silu_mul(cmd, &scratch.gate_buf, &scratch.up_buf, &scratch.gate_buf,
+                        seq_len * intermediate);
+
+    // 16. Down GEMM: gate[seq_len, 3072] x w2[1024, 3072]^T -> ffn_out[seq_len, 1024]
+    gpu.encode_gemm(cmd, &scratch.gate_buf, &gw.w2, &scratch.ffn_out_buf,
+                    seq_len, intermediate, dim);
+
+    // 17. Residual add: output = h + ffn_out
+    gpu.encode_add(cmd, &scratch.h_buf, &scratch.ffn_out_buf, output_buf,
+                   seq_len * dim);
+
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    // Update KV cache length
+    kv_cache.len = seq_len as usize;
+}
+
+/// All-GPU prefill for one slow transformer layer (text tokens, with pre-populated KV cache).
+/// The KV cache already contains `kv_cache.len` entries from a prior reference prefill.
+/// New text K/V are appended, then attention sees the full prefix + text range.
+///
+/// `freqs_buf` must contain RoPE frequencies for the *new* token positions only
+/// (positions kv_cache.len .. kv_cache.len + seq_len, already sliced before calling).
+#[allow(clippy::too_many_arguments)]
+fn prefill_slow_layer_gpu_with_cache_metal(
+    gpu: &GpuContext,
+    input_buf: &metal::Buffer,
+    output_buf: &metal::Buffer,
+    gw: &GpuLayerWeights,
+    scratch: &PrefillScratch,
+    kv_cache: &mut GpuSlowKvCache,
+    freqs_buf: &metal::Buffer,
+    seq_len: u32,
+    _layer_idx: usize,
+) {
+    let n_heads = N_HEAD as u32;
+    let n_kv_heads = N_LOCAL_HEADS as u32;
+    let head_dim = HEAD_DIM as u32;
+    let dim = DIM as u32;
+    let intermediate = INTERMEDIATE_SIZE as u32;
+    let q_size = (N_HEAD * HEAD_DIM) as u32;         // 2048
+    let kv_size = (N_LOCAL_HEADS * HEAD_DIM) as u32;  // 1024
+    let max_seq = kv_cache.max_seq as u32;
+    let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
+    let prefix_len = kv_cache.len as u32;             // already-populated positions
+    let total_kv_len = prefix_len + seq_len;          // after appending text tokens
+
+    let cmd = gpu.queue.new_command_buffer();
+
+    // 1. RMSNorm
+    gpu.encode_rms_norm(cmd, input_buf, &gw.attn_norm_w, &scratch.x_norm_buf,
+                        seq_len, dim, NORM_EPS);
+
+    // 2. QKV GEMM
+    gpu.encode_gemm(cmd, &scratch.x_norm_buf, &gw.wqkv, &scratch.qkv_buf,
+                    seq_len, dim, q_size + 2 * kv_size);
+
+    // 3. Slice QKV
+    gpu.encode_slice_qkv(cmd, &scratch.qkv_buf, &scratch.q_buf, &scratch.k_buf, &scratch.v_buf,
+                         seq_len, q_size, kv_size);
+
+    // 4. Per-head RMSNorm on Q
+    gpu.encode_per_head_rms_norm(cmd, &scratch.q_buf, &gw.q_norm_w_gpu, &scratch.q_buf,
+                                 seq_len * n_heads, head_dim, NORM_EPS);
+
+    // 5. Per-head RMSNorm on K
+    gpu.encode_per_head_rms_norm(cmd, &scratch.k_buf, &gw.k_norm_w_gpu, &scratch.k_buf,
+                                 seq_len * n_kv_heads, head_dim, NORM_EPS);
+
+    // 6. RoPE on Q
+    gpu.encode_rope(cmd, &scratch.q_buf, freqs_buf, &scratch.q_buf,
+                    seq_len, n_heads, head_dim);
+
+    // 7. RoPE on K
+    gpu.encode_rope(cmd, &scratch.k_buf, freqs_buf, &scratch.k_buf,
+                    seq_len, n_kv_heads, head_dim);
+
+    // 8. Bulk scatter K/V into cache at position prefix_len
+    gpu.encode_bulk_scatter_kv(cmd, &scratch.k_buf, &scratch.v_buf,
+                               &kv_cache.k_buf, &kv_cache.v_buf,
+                               seq_len, n_kv_heads, head_dim, max_seq, prefix_len);
+
+    // 9. Prefill causal attention over full range, Q offset = prefix_len
+    gpu.encode_prefill_attention(cmd, &scratch.q_buf,
+                                 &kv_cache.k_buf, &kv_cache.v_buf,
+                                 &scratch.attn_out_buf,
+                                 seq_len, total_kv_len, n_heads, n_kv_heads,
+                                 head_dim, max_seq, scale, prefix_len);
+
+    // 10. Output projection
+    gpu.encode_gemm(cmd, &scratch.attn_out_buf, &gw.wo, &scratch.proj_buf,
+                    seq_len, q_size, dim);
+
+    // 11. Residual add: h = input + proj
+    gpu.encode_add(cmd, input_buf, &scratch.proj_buf, &scratch.h_buf,
+                   seq_len * dim);
+
+    // 12. FFN RMSNorm
+    gpu.encode_rms_norm(cmd, &scratch.h_buf, &gw.ffn_norm_w, &scratch.h_norm_buf,
+                        seq_len, dim, NORM_EPS);
+
+    // 13. Gate GEMM
+    gpu.encode_gemm(cmd, &scratch.h_norm_buf, &gw.w1, &scratch.gate_buf,
+                    seq_len, dim, intermediate);
+
+    // 14. Up GEMM
+    gpu.encode_gemm(cmd, &scratch.h_norm_buf, &gw.w3, &scratch.up_buf,
+                    seq_len, dim, intermediate);
+
+    // 15. SiLU*mul
+    gpu.encode_silu_mul(cmd, &scratch.gate_buf, &scratch.up_buf, &scratch.gate_buf,
+                        seq_len * intermediate);
+
+    // 16. Down GEMM
+    gpu.encode_gemm(cmd, &scratch.gate_buf, &gw.w2, &scratch.ffn_out_buf,
+                    seq_len, intermediate, dim);
+
+    // 17. Residual add: output = h + ffn_out
+    gpu.encode_add(cmd, &scratch.h_buf, &scratch.ffn_out_buf, output_buf,
+                   seq_len * dim);
+
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    // Update KV cache length
+    kv_cache.len = total_kv_len as usize;
+}
+
 // =====================================================================
 // Sampling functions
 // =====================================================================
@@ -7108,7 +7568,7 @@ fn run_generate(config: &GenerateConfig) {
         .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
         .collect();
 
-    // Prefill reference prefix through 28 layers
+    // Prefill reference prefix through 28 layers (all-GPU path)
     let ref_prefill_start = Instant::now();
     let ref_freqs: Vec<f32> = freqs_cis
         .slice(s![0..ref_prefix_len, .., ..])
@@ -7117,19 +7577,33 @@ fn run_generate(config: &GenerateConfig) {
         .collect();
     let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
 
-    let mut x_ref_out = x_ref;
+    // Allocate PrefillScratch and upload initial embeddings to GPU
+    let prefill_scratch = PrefillScratch::new(&gpu, global_max_seq);
+    let x_ref_flat = x_ref.as_slice().unwrap();
+    let mut x_gpu_a = gpu.upload_f32(x_ref_flat);
+    let mut x_gpu_b = gpu.alloc_buffer((ref_prefix_len * DIM * 4) as u64);
+
     for layer_idx in 0..N_LAYERS {
-        x_ref_out = prefill_slow_layer_gpu(
+        prefill_slow_layer_gpu_metal(
             &gpu,
-            &x_ref_out,
+            &x_gpu_a,
+            &x_gpu_b,
             &gpu_layers[layer_idx],
-            &freqs_cis.slice(s![0..ref_prefix_len, .., ..]).to_owned(),
-            &ref_freqs_gpu,
+            &prefill_scratch,
             &mut slow_kv_caches[layer_idx],
+            &ref_freqs_gpu,
+            ref_prefix_len as u32,
+            layer_idx,
         );
+        // Swap: output of this layer becomes input for next layer
+        std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
     }
+    // After the loop, x_gpu_a holds the final output (due to the last swap)
+    let x_ref_out_flat = gpu.read_f32(&x_gpu_a, ref_prefix_len * DIM);
+    let _x_ref_out = Array2::from_shape_vec((ref_prefix_len, DIM), x_ref_out_flat)
+        .expect("reshape ref prefill output");
     let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
-    println!("  Reference prefill: {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
+    println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
 
     // Snapshot KV caches (reference prefix is now stored in all 28 layers)
     let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
@@ -7164,21 +7638,34 @@ fn run_generate(config: &GenerateConfig) {
             .collect();
         let text_freqs_gpu = gpu.upload_f32(&text_freqs);
 
-        // Prefill text tokens through 28 layers using prefill_slow_layer_gpu_with_cache
-        // (reads full K/V from cache for attention, uses gqa_causal_attention_with_offset internally)
+        // Prefill text tokens through 28 layers (all-GPU path)
         let text_prefill_start = Instant::now();
+        let x_text_flat = x_text.as_slice().unwrap();
+        let mut xt_gpu_a = gpu.upload_f32(x_text_flat);
+        let mut xt_gpu_b = gpu.alloc_buffer((text_len * DIM * 4) as u64);
+
         for layer_idx in 0..N_LAYERS {
-            x_text = prefill_slow_layer_gpu_with_cache(
+            prefill_slow_layer_gpu_with_cache_metal(
                 &gpu,
-                &x_text,
+                &xt_gpu_a,
+                &xt_gpu_b,
                 &gpu_layers[layer_idx],
-                &text_freqs_gpu,
+                &prefill_scratch,
                 &mut slow_kv_caches[layer_idx],
+                &text_freqs_gpu,
+                text_len as u32,
+                layer_idx,
             );
+            // Swap: output becomes next layer's input
+            std::mem::swap(&mut xt_gpu_a, &mut xt_gpu_b);
         }
+        // After the loop, xt_gpu_a holds the final output
+        let x_text_out_flat = gpu.read_f32(&xt_gpu_a, text_len * DIM);
+        let x_text = Array2::from_shape_vec((text_len, DIM), x_text_out_flat)
+            .expect("reshape text prefill output");
         let _text_prefill_ms = text_prefill_start.elapsed().as_secs_f64() * 1000.0;
         let restore_and_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-        println!("  Restore + text prefill: {:.0}ms ({} text tokens)", restore_and_prefill_ms, text_len);
+        println!("  Restore + text prefill (GPU): {:.0}ms ({} text tokens)", restore_and_prefill_ms, text_len);
 
         // Initial logits from last hidden state of x_text
         let prompt_len = ref_prefix_len + text_len;

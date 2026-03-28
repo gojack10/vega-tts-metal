@@ -552,3 +552,266 @@ kernel void bf16_matvec_no_smem(
         y[row] = acc;
     }
 }
+
+// =====================================================================
+// bf16_gemm: C[M, N] = A[M, K] × B^T[N, K]
+//
+// A: [M, K] f32 activations, row-major
+// B: [N, K] bf16 weights as ushort, row-major (transposed: each row is one output channel)
+// C: [M, N] f32 output, row-major
+//
+// Simple tiled GEMM: each threadgroup computes a TILE_M × TILE_N block of C.
+// Threadgroup size: 16 × 16 = 256 threads. Each thread computes one output element.
+// Inner loop tiles over K in chunks of TILE_K, loading A and B tiles into shared memory.
+//
+// Dispatch: ceil(M/TILE_M) × ceil(N/TILE_N) threadgroups, 16 × 16 threads per group.
+// =====================================================================
+kernel void bf16_gemm(
+    device const float *A [[buffer(0)]],     // [M, K] f32 activations
+    device const ushort *B [[buffer(1)]],    // [N, K] bf16 weights (transposed)
+    device float *C [[buffer(2)]],           // [M, N] f32 output
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    constant uint &N [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint2 tid_in_tg [[thread_position_in_threadgroup]]
+) {
+    // Tile dimensions
+    constexpr uint TILE_M = 16;
+    constexpr uint TILE_N = 16;
+    constexpr uint TILE_K = 16;
+
+    // Global row/col this thread is responsible for
+    uint row = tg_id.y * TILE_M + tid_in_tg.y;
+    uint col = tg_id.x * TILE_N + tid_in_tg.x;
+
+    // Shared memory tiles
+    threadgroup float As[TILE_M][TILE_K];
+    threadgroup float Bs[TILE_N][TILE_K];
+
+    float acc = 0.0f;
+
+    uint num_k_tiles = (K + TILE_K - 1) / TILE_K;
+
+    for (uint kt = 0; kt < num_k_tiles; kt++) {
+        uint k_base = kt * TILE_K;
+
+        // Load A tile: As[tid_in_tg.y][tid_in_tg.x] = A[row, k_base + tid_in_tg.x]
+        uint a_k = k_base + tid_in_tg.x;
+        if (row < M && a_k < K) {
+            As[tid_in_tg.y][tid_in_tg.x] = A[(uint64_t)row * K + a_k];
+        } else {
+            As[tid_in_tg.y][tid_in_tg.x] = 0.0f;
+        }
+
+        // Load B tile: Bs[tid_in_tg.y][tid_in_tg.x] = B[col_for_this_thread, k_base + tid_in_tg.x]
+        // tid_in_tg.y indexes the N-tile dimension here (which row of B to load)
+        uint b_n = tg_id.x * TILE_N + tid_in_tg.y;
+        uint b_k = k_base + tid_in_tg.x;
+        if (b_n < N && b_k < K) {
+            Bs[tid_in_tg.y][tid_in_tg.x] = bf16_to_f32(B[(uint64_t)b_n * K + b_k]);
+        } else {
+            Bs[tid_in_tg.y][tid_in_tg.x] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Accumulate: dot product of A row and B column in shared memory
+        // C[row, col] += sum_k As[tid_in_tg.y][k] * Bs[col_within_tile][k]
+        uint k_limit = min(TILE_K, K - k_base);
+        for (uint k = 0; k < k_limit; k++) {
+            acc += As[tid_in_tg.y][k] * Bs[tid_in_tg.x][k];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Write output
+    if (row < M && col < N) {
+        C[(uint64_t)row * N + col] = acc;
+    }
+}
+
+// =====================================================================
+// prefill_causal_attention: Batched causal attention for prefill.
+//
+// Computes multi-head attention over all query positions simultaneously,
+// with a causal mask allowing query at position qi to attend to key
+// positions kj where kj <= q_offset + qi.
+//
+// Handles GQA (grouped query attention) with n_heads > n_kv_heads.
+// Input Q: f32 [q_len, n_heads * head_dim]  (row-major, heads interleaved)
+// K_cache:  f32 [n_kv_heads, max_seq, head_dim]
+// V_cache:  f32 [n_kv_heads, max_seq, head_dim]
+// Output:   f32 [q_len, n_heads * head_dim]
+//
+// Dispatch: threadgroups = q_len * n_heads, threads_per_tg = 256
+// One threadgroup per (query_position, query_head) pair.
+// =====================================================================
+kernel void prefill_causal_attention(
+    device const float *Q [[buffer(0)]],
+    device const float *K_cache [[buffer(1)]],
+    device const float *V_cache [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint &q_len [[buffer(4)]],
+    constant uint &kv_len [[buffer(5)]],
+    constant uint &n_heads [[buffer(6)]],
+    constant uint &n_kv_heads [[buffer(7)]],
+    constant uint &head_dim [[buffer(8)]],
+    constant uint &max_seq [[buffer(9)]],
+    constant float &scale [[buffer(10)]],
+    constant uint &q_offset [[buffer(11)]],
+    uint group_id [[threadgroup_position_in_grid]],
+    uint tid_in_group [[thread_index_in_threadgroup]],
+    uint group_size [[threads_per_threadgroup]]
+) {
+    uint qi = group_id / n_heads;
+    uint head = group_id % n_heads;
+    uint gqa_ratio = n_heads / n_kv_heads;
+    uint kv_head = head / gqa_ratio;
+    uint causal_limit = q_offset + qi;
+
+    // Pointers for this query position and head
+    device const float *q_vec = Q + (uint64_t)qi * n_heads * head_dim + (uint64_t)head * head_dim;
+    device const float *k_head = K_cache + (uint64_t)kv_head * max_seq * head_dim;
+    device const float *v_head = V_cache + (uint64_t)kv_head * max_seq * head_dim;
+    device float *out_vec = out + (uint64_t)qi * n_heads * head_dim + (uint64_t)head * head_dim;
+
+    threadgroup float shared_reduce[256];
+    threadgroup float shared_scores[512];
+
+    // ---- Pass 1: Compute dot-product scores and find global max ----
+    float local_max = -INFINITY;
+
+    for (uint kj = tid_in_group; kj < kv_len; kj += group_size) {
+        if (kj <= causal_limit) {
+            device const float *k_vec = k_head + (uint64_t)kj * head_dim;
+            float dot = 0.0f;
+            for (uint d = 0; d < head_dim; d++) {
+                dot += q_vec[d] * k_vec[d];
+            }
+            float s = dot * scale;
+            shared_scores[kj] = s;
+            local_max = max(local_max, s);
+        } else {
+            shared_scores[kj] = -INFINITY;
+        }
+    }
+
+    // Parallel reduction to find global max
+    shared_reduce[tid_in_group] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = group_size / 2; stride > 0; stride >>= 1) {
+        if (tid_in_group < stride) {
+            shared_reduce[tid_in_group] = max(shared_reduce[tid_in_group],
+                                               shared_reduce[tid_in_group + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float global_max = shared_reduce[0];
+
+    // ---- Pass 2: Compute exp(score - max) and sum ----
+    float local_sum = 0.0f;
+    for (uint kj = tid_in_group; kj < kv_len; kj += group_size) {
+        float e = exp(shared_scores[kj] - global_max);
+        shared_scores[kj] = e;
+        local_sum += e;
+    }
+
+    // Parallel reduction to find sum
+    shared_reduce[tid_in_group] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = group_size / 2; stride > 0; stride >>= 1) {
+        if (tid_in_group < stride) {
+            shared_reduce[tid_in_group] += shared_reduce[tid_in_group + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float sum_exp = shared_reduce[0];
+
+    // Normalize scores to attention weights
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kj = tid_in_group; kj < kv_len; kj += group_size) {
+        shared_scores[kj] /= sum_exp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- Pass 3: Weighted sum of V vectors ----
+    for (uint d = tid_in_group; d < head_dim; d += group_size) {
+        float acc = 0.0f;
+        for (uint kj = 0; kj < kv_len; kj++) {
+            acc += shared_scores[kj] * v_head[(uint64_t)kj * head_dim + d];
+        }
+        out_vec[d] = acc;
+    }
+}
+
+// =====================================================================
+// slice_qkv: De-interleave concatenated QKV into separate Q, K, V buffers.
+// Input:  [seq_len, q_size + 2*kv_size] where each row is [Q_i, K_i, V_i]
+// Output: Q [seq_len * q_size], K [seq_len * kv_size], V [seq_len * kv_size]
+// Each thread copies one float.
+// =====================================================================
+kernel void slice_qkv(
+    device const float *qkv [[buffer(0)]],
+    device float *q_out [[buffer(1)]],
+    device float *k_out [[buffer(2)]],
+    device float *v_out [[buffer(3)]],
+    constant uint &seq_len [[buffer(4)]],
+    constant uint &q_size [[buffer(5)]],
+    constant uint &kv_size [[buffer(6)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint row_size = q_size + 2 * kv_size;
+    uint total = seq_len * row_size;
+    if (tid >= total) return;
+
+    uint row = tid / row_size;
+    uint col = tid % row_size;
+    float val = qkv[tid];
+
+    if (col < q_size) {
+        q_out[row * q_size + col] = val;
+    } else if (col < q_size + kv_size) {
+        k_out[row * kv_size + (col - q_size)] = val;
+    } else {
+        v_out[row * kv_size + (col - q_size - kv_size)] = val;
+    }
+}
+
+// =====================================================================
+// bulk_scatter_kv: Scatter prefill K/V from token-major into head-major KV cache.
+// Source: [seq_len, n_kv_heads * head_dim]  (token-major)
+// Dest:   [n_kv_heads, max_seq, head_dim]   (head-major)
+// Writes positions [start_pos .. start_pos + seq_len].
+// Each thread copies one float for both K and V.
+// =====================================================================
+kernel void bulk_scatter_kv(
+    device const float *k_src [[buffer(0)]],
+    device const float *v_src [[buffer(1)]],
+    device float *k_cache [[buffer(2)]],
+    device float *v_cache [[buffer(3)]],
+    constant uint &seq_len [[buffer(4)]],
+    constant uint &n_kv_heads [[buffer(5)]],
+    constant uint &head_dim [[buffer(6)]],
+    constant uint &max_seq [[buffer(7)]],
+    constant uint &start_pos [[buffer(8)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint total = seq_len * n_kv_heads * head_dim;
+    if (tid >= total) return;
+
+    uint kv_size = n_kv_heads * head_dim;
+    uint token_idx = tid / kv_size;
+    uint remainder = tid % kv_size;
+    uint head_idx = remainder / head_dim;
+    uint dim_idx = remainder % head_dim;
+
+    uint src_idx = token_idx * kv_size + head_idx * head_dim + dim_idx;
+    uint dst_idx = head_idx * (max_seq * head_dim) + (start_pos + token_idx) * head_dim + dim_idx;
+
+    k_cache[dst_idx] = k_src[src_idx];
+    v_cache[dst_idx] = v_src[src_idx];
+}
