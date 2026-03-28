@@ -1,15 +1,19 @@
 use base64::Engine;
 use byteorder::{LittleEndian, ReadBytesExt};
-use half::bf16;
+use half::{bf16, f16};
+use half::slice::HalfFloatSliceExt;
+use half::vec::HalfFloatVecExt;
 use ndarray::{s, Array1, Array2, Array3};
 use ndarray_npy::ReadNpyExt;
 use rand::Rng;
 use rand::SeedableRng;
+use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::RwLock;
 use std::time::Instant;
 
 // --- Apple Accelerate BLAS FFI ---
@@ -684,6 +688,10 @@ struct CodecBin {
     bin_path: PathBuf,
     data_section_offset: u64,
     manifest: HashMap<String, TensorInfo>,
+    /// f16 weight cache: stores tensors in half precision to halve memory footprint.
+    /// On cache hit, converts f16 -> f32 for BLAS (avoids disk I/O).
+    /// Thread-safe via RwLock for pipelined DAC on background threads.
+    f16_cache: RwLock<HashMap<String, (Vec<f16>, Vec<usize>)>>,
 }
 
 impl CodecBin {
@@ -712,11 +720,56 @@ impl CodecBin {
             bin_path,
             data_section_offset,
             manifest,
+            f16_cache: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Load a flat tensor as Vec<f32> with arbitrary shape
+    /// Load a flat tensor as Vec<f32> with arbitrary shape.
+    /// Uses the f16 weight cache: first access reads from disk and caches in f16,
+    /// subsequent accesses convert cached f16 -> f32 (no disk I/O).
+    /// The f16 storage halves memory footprint and improves CPU cache behavior.
     fn load_flat(&self, name: &str) -> (Vec<f32>, Vec<usize>) {
+        // Fast path: check cache (read lock)
+        {
+            let cache = self.f16_cache.read().unwrap();
+            if let Some((f16_data, shape)) = cache.get(name) {
+                // Bulk f16 -> f32 conversion (SIMD-optimized in half crate)
+                let mut f32_data = vec![0.0f32; f16_data.len()];
+                f16_data.convert_to_f32_slice(&mut f32_data);
+                return (f32_data, shape.clone());
+            }
+        }
+
+        // Slow path: load from disk, cache as f16
+        let info = self
+            .manifest
+            .get(name)
+            .unwrap_or_else(|| panic!("codec tensor '{}' not found in manifest", name));
+        let num_elements: usize = info.shape.iter().product();
+        let abs_offset = self.data_section_offset + info.offset;
+        let f32_data = if info.dtype == "f32" {
+            read_f32_tensor(&self.bin_path, abs_offset, num_elements)
+        } else if info.dtype == "bf16" {
+            read_bf16_tensor(&self.bin_path, abs_offset, num_elements)
+        } else {
+            panic!("unsupported dtype '{}' for {}", info.dtype, name);
+        };
+
+        // Store in cache as f16 (bulk SIMD-optimized conversion)
+        let f16_data: Vec<f16> = Vec::from_f32_slice(&f32_data);
+        let shape = info.shape.clone();
+        {
+            let mut cache = self.f16_cache.write().unwrap();
+            cache.insert(name.to_string(), (f16_data, shape.clone()));
+        }
+
+        (f32_data, shape)
+    }
+
+    /// Load a flat tensor directly from disk, bypassing the f16 cache.
+    /// Used for paths where f16 precision loss is not acceptable or caching is unwanted.
+    #[allow(dead_code)]
+    fn load_flat_uncached(&self, name: &str) -> (Vec<f32>, Vec<usize>) {
         let info = self
             .manifest
             .get(name)
@@ -768,6 +821,105 @@ impl CodecBin {
             .unwrap_or_else(|| panic!("codec tensor '{}' not found", name))
             .shape
             .clone()
+    }
+
+    /// Eagerly load all DAC decoder weights into the f16 cache.
+    /// Call once at startup to eliminate disk I/O during decode.
+    /// Returns (num_tensors_cached, total_f16_bytes).
+    fn warmup_dac_cache(&self) -> (usize, usize) {
+        let warmup_start = Instant::now();
+        let mut names: Vec<String> = Vec::new();
+
+        // Quantizer codebook + out_proj weights
+        names.push("quantizer.semantic_quantizer.quantizers.0.codebook.weight".to_string());
+        names.push("quantizer.semantic_quantizer.quantizers.0.out_proj.weight".to_string());
+        names.push("quantizer.semantic_quantizer.quantizers.0.out_proj.bias".to_string());
+        for cb in 0..9 {
+            names.push(format!("quantizer.quantizer.quantizers.{}.codebook.weight", cb));
+            names.push(format!("quantizer.quantizer.quantizers.{}.out_proj.weight", cb));
+            names.push(format!("quantizer.quantizer.quantizers.{}.out_proj.bias", cb));
+        }
+
+        // Post-module transformer (8 layers)
+        for layer in 0..8 {
+            let lp = format!("quantizer.post_module.layers.{}", layer);
+            names.push(format!("{}.attention_norm.weight", lp));
+            names.push(format!("{}.attention.wqkv.weight", lp));
+            names.push(format!("{}.attention.wo.weight", lp));
+            names.push(format!("{}.attention_layer_scale.gamma", lp));
+            names.push(format!("{}.ffn_norm.weight", lp));
+            names.push(format!("{}.feed_forward.w1.weight", lp));
+            names.push(format!("{}.feed_forward.w3.weight", lp));
+            names.push(format!("{}.feed_forward.w2.weight", lp));
+            names.push(format!("{}.ffn_layer_scale.gamma", lp));
+        }
+        names.push("quantizer.post_module.norm.weight".to_string());
+
+        // Quantizer upsample (2 stages)
+        for stage in 0..2 {
+            let prefix = format!("quantizer.upsample.{}", stage);
+            names.push(format!("{}.0.conv.weight", prefix));
+            names.push(format!("{}.0.conv.bias", prefix));
+            names.push(format!("{}.1.dwconv.conv.weight", prefix));
+            names.push(format!("{}.1.dwconv.conv.bias", prefix));
+            names.push(format!("{}.1.norm.weight", prefix));
+            names.push(format!("{}.1.norm.bias", prefix));
+            names.push(format!("{}.1.pwconv1.weight", prefix));
+            names.push(format!("{}.1.pwconv1.bias", prefix));
+            names.push(format!("{}.1.pwconv2.weight", prefix));
+            names.push(format!("{}.1.pwconv2.bias", prefix));
+            names.push(format!("{}.1.gamma", prefix));
+        }
+
+        // Decoder: initial conv
+        names.push("decoder.model.0.conv.weight".to_string());
+        names.push("decoder.model.0.conv.bias".to_string());
+
+        // Decoder blocks (4 blocks, each with snake + conv_transpose + 3 residual units)
+        for i in 1..=4 {
+            let prefix = format!("decoder.model.{}", i);
+            names.push(format!("{}.block.0.alpha", prefix));
+            names.push(format!("{}.block.1.conv.weight", prefix));
+            names.push(format!("{}.block.1.conv.bias", prefix));
+            for ru in 2..=4 {
+                names.push(format!("{}.block.{}.block.0.alpha", prefix, ru));
+                names.push(format!("{}.block.{}.block.1.conv.weight", prefix, ru));
+                names.push(format!("{}.block.{}.block.1.conv.bias", prefix, ru));
+                names.push(format!("{}.block.{}.block.2.alpha", prefix, ru));
+                names.push(format!("{}.block.{}.block.3.conv.weight", prefix, ru));
+                names.push(format!("{}.block.{}.block.3.conv.bias", prefix, ru));
+            }
+        }
+
+        // Final snake + conv + tanh
+        names.push("decoder.model.5.alpha".to_string());
+        names.push("decoder.model.6.conv.weight".to_string());
+        names.push("decoder.model.6.conv.bias".to_string());
+
+        // Load all weights (populates the f16 cache via load_flat)
+        let mut total_f16_bytes: usize = 0;
+        let mut count = 0;
+        for name in &names {
+            if self.manifest.contains_key(name.as_str()) {
+                let _ = self.load_flat(name);
+                let cache = self.f16_cache.read().unwrap();
+                if let Some((data, _)) = cache.get(name.as_str()) {
+                    total_f16_bytes += data.len() * 2; // 2 bytes per f16
+                }
+                count += 1;
+            }
+        }
+
+        let elapsed = warmup_start.elapsed();
+        println!(
+            "  DAC f16 weight cache: {} tensors, {:.1} MB f16 ({:.1} MB f32 equivalent), loaded in {:.0}ms",
+            count,
+            total_f16_bytes as f64 / 1e6,
+            total_f16_bytes as f64 * 2.0 / 1e6,
+            elapsed.as_secs_f64() * 1000.0,
+        );
+
+        (count, total_f16_bytes)
     }
 }
 
@@ -4146,16 +4298,31 @@ fn snake_activation_fast(x: &Tensor3D, alpha: &[f32]) -> Tensor3D {
 
     // Process linearly: data is laid out as [channels, length]
     // For each channel c, process all length elements contiguously
-    for c in 0..x.d1 {
-        let a = alpha[c];
-        let inv_a = 1.0 / (a + 1e-9);
-        let offset = c * length;
-        let src = &x.data[offset..offset + length];
-        let dst = &mut out_data[offset..offset + length];
-        for t in 0..length {
-            let v = src[t];
-            let s = (a * v).sin();
-            dst[t] = v + inv_a * s * s;
+    // Use rayon par_chunks_mut for parallel per-channel processing when large enough
+    if total >= 10_000 {
+        out_data.par_chunks_mut(length).enumerate().for_each(|(c, dst)| {
+            let a = alpha[c];
+            let inv_a = 1.0 / (a + 1e-9);
+            let offset = c * length;
+            let src = &x.data[offset..offset + length];
+            for t in 0..length {
+                let v = src[t];
+                let s = (a * v).sin();
+                dst[t] = v + inv_a * s * s;
+            }
+        });
+    } else {
+        for c in 0..x.d1 {
+            let a = alpha[c];
+            let inv_a = 1.0 / (a + 1e-9);
+            let offset = c * length;
+            let src = &x.data[offset..offset + length];
+            let dst = &mut out_data[offset..offset + length];
+            for t in 0..length {
+                let v = src[t];
+                let s = (a * v).sin();
+                dst[t] = v + inv_a * s * s;
+            }
         }
     }
 
@@ -4660,40 +4827,72 @@ fn conv_transpose1d(
             // For each (oc, k, it): output[b, oc, it*stride + k*dilation] += gemm_out[oc*ks+k, it]
             let out_b_offset = b * out_ch * out_len;
 
-            if dilation == 1 {
-                // Fast path for dilation=1 (all current call sites)
-                for oc in 0..out_ch {
-                    let out_ch_offset = out_b_offset + oc * out_len;
+            if out_ch * out_len >= 10_000 {
+                // Parallel col2im + bias: each output channel is independent
+                let out_slice = &mut output.data[out_b_offset..out_b_offset + out_ch * out_len];
+                out_slice.par_chunks_mut(out_len).enumerate().for_each(|(oc, out_chunk)| {
                     let gemm_oc_offset = oc * kernel_size * in_len;
-                    for k in 0..kernel_size {
-                        let gemm_row_offset = gemm_oc_offset + k * in_len;
-                        for it in 0..in_len {
-                            let ot = it * stride + k;
-                            output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                    if dilation == 1 {
+                        for k in 0..kernel_size {
+                            let gemm_row_offset = gemm_oc_offset + k * in_len;
+                            for it in 0..in_len {
+                                let ot = it * stride + k;
+                                out_chunk[ot] += gemm_out[gemm_row_offset + it];
+                            }
+                        }
+                    } else {
+                        for k in 0..kernel_size {
+                            let gemm_row_offset = gemm_oc_offset + k * in_len;
+                            for it in 0..in_len {
+                                let ot = it * stride + k * dilation;
+                                out_chunk[ot] += gemm_out[gemm_row_offset + it];
+                            }
                         }
                     }
-                }
+                    // Fuse bias addition into the same parallel pass
+                    if !bias.is_empty() {
+                        let bias_val = bias[oc];
+                        for ot in 0..out_chunk.len() {
+                            out_chunk[ot] += bias_val;
+                        }
+                    }
+                });
             } else {
-                for oc in 0..out_ch {
-                    let out_ch_offset = out_b_offset + oc * out_len;
-                    let gemm_oc_offset = oc * kernel_size * in_len;
-                    for k in 0..kernel_size {
-                        let gemm_row_offset = gemm_oc_offset + k * in_len;
-                        for it in 0..in_len {
-                            let ot = it * stride + k * dilation;
-                            output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                if dilation == 1 {
+                    // Fast path for dilation=1 (all current call sites)
+                    for oc in 0..out_ch {
+                        let out_ch_offset = out_b_offset + oc * out_len;
+                        let gemm_oc_offset = oc * kernel_size * in_len;
+                        for k in 0..kernel_size {
+                            let gemm_row_offset = gemm_oc_offset + k * in_len;
+                            for it in 0..in_len {
+                                let ot = it * stride + k;
+                                output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                            }
+                        }
+                    }
+                } else {
+                    for oc in 0..out_ch {
+                        let out_ch_offset = out_b_offset + oc * out_len;
+                        let gemm_oc_offset = oc * kernel_size * in_len;
+                        for k in 0..kernel_size {
+                            let gemm_row_offset = gemm_oc_offset + k * in_len;
+                            for it in 0..in_len {
+                                let ot = it * stride + k * dilation;
+                                output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                            }
                         }
                     }
                 }
-            }
 
-            // Add bias
-            if !bias.is_empty() {
-                for oc in 0..out_ch {
-                    let bias_val = bias[oc];
-                    let out_ch_offset = out_b_offset + oc * out_len;
-                    for ot in 0..out_len {
-                        output.data[out_ch_offset + ot] += bias_val;
+                // Add bias
+                if !bias.is_empty() {
+                    for oc in 0..out_ch {
+                        let bias_val = bias[oc];
+                        let out_ch_offset = out_b_offset + oc * out_len;
+                        for ot in 0..out_len {
+                            output.data[out_ch_offset + ot] += bias_val;
+                        }
                     }
                 }
             }
@@ -4881,13 +5080,22 @@ fn causal_conv1d(
                 in_len as i32,   // ldc = in_len
             );
         }
-        // Add bias
+        // Add bias (parallel when large enough)
         if !bias.is_empty() {
-            for oc in 0..out_ch {
-                let bias_val = bias[oc];
-                let row_start = oc * in_len;
-                for ot in 0..in_len {
-                    output.data[row_start + ot] += bias_val;
+            if out_ch * in_len >= 10_000 {
+                output.data.par_chunks_mut(in_len).enumerate().for_each(|(oc, chunk)| {
+                    let bias_val = bias[oc];
+                    for ot in 0..chunk.len() {
+                        chunk[ot] += bias_val;
+                    }
+                });
+            } else {
+                for oc in 0..out_ch {
+                    let bias_val = bias[oc];
+                    let row_start = oc * in_len;
+                    for ot in 0..in_len {
+                        output.data[row_start + ot] += bias_val;
+                    }
                 }
             }
         }
@@ -4951,13 +5159,22 @@ fn causal_conv1d(
             }
         }
 
-        // Add bias
+        // Add bias (parallel when large enough)
         if !bias.is_empty() {
-            for oc in 0..out_ch {
-                let bias_val = bias[oc];
-                let row_start = oc * out_len;
-                for ot in 0..out_len {
-                    output.data[row_start + ot] += bias_val;
+            if out_ch * out_len >= 10_000 {
+                output.data.par_chunks_mut(out_len).enumerate().for_each(|(oc, chunk)| {
+                    let bias_val = bias[oc];
+                    for ot in 0..chunk.len() {
+                        chunk[ot] += bias_val;
+                    }
+                });
+            } else {
+                for oc in 0..out_ch {
+                    let bias_val = bias[oc];
+                    let row_start = oc * out_len;
+                    for ot in 0..out_len {
+                        output.data[row_start + ot] += bias_val;
+                    }
                 }
             }
         }
@@ -5015,8 +5232,14 @@ fn tanh_activation(x: &Tensor3D) -> Tensor3D {
 fn tensor_add(a: &Tensor3D, b: &Tensor3D) -> Tensor3D {
     assert_eq!(a.data.len(), b.data.len(), "tensor_add: shape mismatch");
     let mut out = a.clone();
-    for i in 0..out.data.len() {
-        out.data[i] += b.data[i];
+    if out.data.len() >= 10_000 {
+        out.data.par_iter_mut().zip(b.data.par_iter()).for_each(|(o, &bv)| {
+            *o += bv;
+        });
+    } else {
+        for i in 0..out.data.len() {
+            out.data[i] += b.data[i];
+        }
     }
     out
 }
@@ -5025,8 +5248,14 @@ fn tensor_add(a: &Tensor3D, b: &Tensor3D) -> Tensor3D {
 /// Add b into a in-place, consuming a.
 fn tensor_add_inplace(mut a: Tensor3D, b: &Tensor3D) -> Tensor3D {
     assert_eq!(a.data.len(), b.data.len(), "tensor_add_inplace: shape mismatch");
-    for i in 0..a.data.len() {
-        a.data[i] += b.data[i];
+    if a.data.len() >= 10_000 {
+        a.data.par_iter_mut().zip(b.data.par_iter()).for_each(|(av, &bv)| {
+            *av += bv;
+        });
+    } else {
+        for i in 0..a.data.len() {
+            a.data[i] += b.data[i];
+        }
     }
     a
 }
@@ -5044,7 +5273,7 @@ fn residual_unit(
 ) -> Tensor3D {
     // block.0 = Snake1d(dim)
     let alpha0 = codec.load_1d(&format!("{}.block.0.alpha", prefix));
-    let x = snake_activation(input, &alpha0);
+    let x = snake_activation_fast(input, &alpha0);
 
     // block.1 = CausalWNConv1d(dim, dim, kernel_size=7, dilation=dilation)
     let (w1, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
@@ -5053,7 +5282,7 @@ fn residual_unit(
 
     // block.2 = Snake1d(dim)
     let alpha2 = codec.load_1d(&format!("{}.block.2.alpha", prefix));
-    let x = snake_activation(&x, &alpha2);
+    let x = snake_activation_fast(&x, &alpha2);
 
     // block.3 = CausalWNConv1d(dim, dim, kernel_size=1)
     let (w3, _, _, _) = codec.load_3d(&format!("{}.block.3.conv.weight", prefix));
@@ -5083,7 +5312,7 @@ fn decoder_block(
 ) -> Tensor3D {
     // block.0 = Snake1d(input_dim)
     let alpha = codec.load_1d(&format!("{}.block.0.alpha", prefix));
-    let x = snake_activation(input, &alpha);
+    let x = snake_activation_fast(input, &alpha);
 
     // block.1 = CausalWNConvTranspose1d(input_dim, output_dim, kernel_size=2*stride, stride=stride)
     let kernel_size = 2 * stride;
@@ -5789,7 +6018,7 @@ fn run_t6(export_dir: &PathBuf) {
 
     // Snake1d(96) = decoder.model.5
     let alpha_final = codec.load_1d("decoder.model.5.alpha");
-    x = snake_activation(&x, &alpha_final);
+    x = snake_activation_fast(&x, &alpha_final);
 
     // Conv1d(96, 1, k=7) = decoder.model.6
     let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
@@ -6347,8 +6576,9 @@ fn run_bench_dac(export_dir: &PathBuf) {
     // Initialize GPU for DAC acceleration
     let gpu = GpuContext::new();
 
-    // Load codec weights
+    // Load codec weights + warm up f16 cache
     let codec = CodecBin::open(export_dir);
+    codec.warmup_dac_cache();
 
     let n_codebooks = 10usize;
     let t_len = 38usize;
@@ -8093,59 +8323,78 @@ fn prefill_slow_layer_gpu_with_cache_metal(
 // Sampling functions
 // =====================================================================
 
-/// Sample from logits with temperature, top-k, and top-p.
+/// Sample from logits with temperature and top-p.
+/// Matches Python logits_to_probs() order: rep_penalty → top-p → temperature → softmax → sample.
 fn sample_logits(
     logits: &[f32],
     temperature: f32,
-    top_k: usize,
+    _top_k: usize,
     top_p: f32,
     rng: &mut rand_chacha::ChaCha8Rng,
+    previous_tokens: Option<&[usize]>,
 ) -> usize {
     let n = logits.len();
 
-    // Temperature scaling
-    let scaled: Vec<f32> = logits.iter().map(|&l| l / temperature.max(1e-5)).collect();
-
-    // Top-K: get indices sorted by logit value descending
-    let mut indexed: Vec<(usize, f32)> = scaled.iter().enumerate().map(|(i, &v)| (i, v)).collect();
-    indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    let k = if top_k > 0 && top_k < n { top_k } else { n };
-    indexed.truncate(k);
-
-    // Softmax over top-k
-    let max_val = indexed[0].1;
-    let mut probs: Vec<f32> = indexed.iter().map(|(_, v)| (v - max_val).exp()).collect();
-    let sum: f32 = probs.iter().sum();
-    for p in probs.iter_mut() {
-        *p /= sum;
-    }
-
-    // Top-P (nucleus sampling)
-    let mut cum_prob = 0.0f32;
-    let mut cutoff = probs.len();
-    for (i, &p) in probs.iter().enumerate() {
-        cum_prob += p;
-        if cum_prob > top_p {
-            cutoff = i + 1;
-            break;
+    // Step 1: Repetition penalty (same as Python)
+    let rep_penalty: f32 = 1.5;
+    let mut working = logits.to_vec();
+    if let Some(prev) = previous_tokens {
+        for &tok in prev {
+            if tok < n {
+                if working[tok] < 0.0 {
+                    working[tok] *= rep_penalty;
+                } else {
+                    working[tok] /= rep_penalty;
+                }
+            }
         }
     }
-    probs.truncate(cutoff);
-    indexed.truncate(cutoff);
 
-    // Renormalize
+    // Step 2: Top-P filtering on raw logits (BEFORE temperature, matching Python)
+    // Sort by logit value descending
+    let mut indexed: Vec<(usize, f32)> = working.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+    indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Softmax for cumulative probability calculation
+    let max_val = indexed[0].1;
+    let mut cum_probs: Vec<f32> = Vec::with_capacity(indexed.len());
+    let mut exp_sum = 0.0f32;
+    for &(_, v) in &indexed {
+        exp_sum += (v - max_val).exp();
+    }
+    let mut cum = 0.0f32;
+    for &(_, v) in &indexed {
+        cum += (v - max_val).exp() / exp_sum;
+        cum_probs.push(cum);
+    }
+
+    // Mask out tokens beyond top_p threshold (keep at least one)
+    for i in 0..indexed.len() {
+        if i > 0 && cum_probs[i - 1] > top_p {
+            working[indexed[i].0] = f32::NEG_INFINITY;
+        }
+    }
+
+    // Step 3: Temperature scaling (AFTER top-p, matching Python)
+    for v in working.iter_mut() {
+        if *v > f32::NEG_INFINITY {
+            *v /= temperature.max(1e-5);
+        }
+    }
+
+    // Step 4: Final softmax
+    let max_val = working.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<f32> = working.iter().map(|&v| (v - max_val).exp()).collect();
     let sum: f32 = probs.iter().sum();
     for p in probs.iter_mut() {
         *p /= sum;
     }
 
-    // Sample using Gumbel trick (same as Python's multinomial_sample_one_no_sync)
+    // Step 5: Sample using Gumbel trick (same as Python's multinomial_sample_one_no_sync)
     let mut best_idx = 0;
     let mut best_val = f32::NEG_INFINITY;
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.0 {
-            // Gumbel noise: -log(-log(U)) where U ~ Uniform(0,1)
             let u: f32 = rng.gen_range(1e-10f32..1.0f32);
             let gumbel = p.ln() - (-u.ln()).ln();
             if gumbel > best_val {
@@ -8155,7 +8404,7 @@ fn sample_logits(
         }
     }
 
-    indexed[best_idx].0
+    best_idx
 }
 
 // =====================================================================
@@ -8184,7 +8433,6 @@ fn chunk_text(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        // Split on newline (paragraph break)
         if chars[i] == '\n' {
             let trimmed = current.trim().to_string();
             if !trimmed.is_empty() {
@@ -8197,7 +8445,6 @@ fn chunk_text(text: &str) -> Vec<String> {
 
         current.push(chars[i]);
 
-        // Split on sentence-ending punctuation
         if (chars[i] == '.' || chars[i] == '!' || chars[i] == '?')
             && (i + 1 >= chars.len() || chars[i + 1] == ' ' || chars[i + 1] == '"'
                 || chars[i + 1] == '\'' || chars[i + 1] == '\n')
@@ -8217,7 +8464,34 @@ fn chunk_text(text: &str) -> Vec<String> {
         sentences.push(current.trim().to_string());
     }
 
-    sentences
+    // Merge short sentences so no chunk is too short for the model.
+    // Target: each chunk should have at least ~50 characters (~10 words).
+    let min_chunk_chars = 50;
+    let mut merged: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    for s in &sentences {
+        if buf.is_empty() {
+            buf = s.clone();
+        } else {
+            buf.push(' ');
+            buf.push_str(s);
+        }
+        if buf.len() >= min_chunk_chars {
+            merged.push(buf.clone());
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        // Attach remainder to last chunk if possible
+        if let Some(last) = merged.last_mut() {
+            last.push(' ');
+            last.push_str(&buf);
+        } else {
+            merged.push(buf);
+        }
+    }
+
+    merged
 }
 
 /// DAC decode: convert codebook indices to audio samples (GPU-accelerated version).
@@ -8302,9 +8576,439 @@ fn dac_decode(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext) -> Vec
     dx.data
 }
 
+// ==================== ScratchPool for DAC buffer reuse ====================
+// Reduces ~100+ large heap allocations per DAC decode call to ~10-20 by reusing
+// Vec<f32> buffers across sequential operations in the decoder blocks.
+
+struct ScratchPool {
+    buffers: Vec<Vec<f32>>,
+}
+
+impl ScratchPool {
+    fn new() -> Self {
+        ScratchPool { buffers: Vec::new() }
+    }
+
+    /// Get a zeroed buffer of exactly `size` elements, reusing an existing allocation if possible.
+    fn get(&mut self, size: usize) -> Vec<f32> {
+        // Find smallest buffer that's large enough
+        if let Some(pos) = self.buffers.iter().position(|b| b.len() >= size) {
+            let mut buf = self.buffers.swap_remove(pos);
+            // If oversized by more than 2x, don't reuse (avoid wasting memory)
+            if buf.len() > size * 2 {
+                self.buffers.push(buf);
+                vec![0.0f32; size]
+            } else {
+                buf.truncate(size);
+                buf.resize(size, 0.0);
+                buf.iter_mut().for_each(|x| *x = 0.0);
+                buf
+            }
+        } else {
+            vec![0.0f32; size]
+        }
+    }
+
+    /// Return a buffer to the pool for future reuse.
+    fn put(&mut self, buf: Vec<f32>) {
+        // Only keep buffers above a minimum size (4KB = 1024 f32s)
+        if buf.capacity() >= 1024 {
+            self.buffers.push(buf);
+        }
+    }
+
+    /// Get a zeroed Tensor3D, reusing a buffer from the pool if possible.
+    fn get_tensor(&mut self, d0: usize, d1: usize, d2: usize) -> Tensor3D {
+        let data = self.get(d0 * d1 * d2);
+        Tensor3D { data, d0, d1, d2 }
+    }
+
+    /// Return a Tensor3D's data buffer to the pool.
+    fn put_tensor(&mut self, t: Tensor3D) {
+        self.put(t.data);
+    }
+}
+
+/// CPU-optimized snake activation with buffer reuse from ScratchPool.
+fn snake_activation_fast_pooled(x: &Tensor3D, alpha: &[f32], pool: &mut ScratchPool) -> Tensor3D {
+    let total = x.data.len();
+    let mut out_data = pool.get(total);
+    let length = x.d2;
+
+    for c in 0..x.d1 {
+        let a = alpha[c];
+        let inv_a = 1.0 / (a + 1e-9);
+        let offset = c * length;
+        let src = &x.data[offset..offset + length];
+        let dst = &mut out_data[offset..offset + length];
+        for t in 0..length {
+            let v = src[t];
+            let s = (a * v).sin();
+            dst[t] = v + inv_a * s * s;
+        }
+    }
+
+    Tensor3D {
+        data: out_data,
+        d0: x.d0,
+        d1: x.d1,
+        d2: x.d2,
+    }
+}
+
+/// CausalConv1d with buffer reuse from ScratchPool.
+fn causal_conv1d_pooled(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    out_ch: usize,
+    in_ch_per_group: usize,
+    kernel_size: usize,
+    stride: usize,
+    dilation: usize,
+    groups: usize,
+    pool: &mut ScratchPool,
+) -> Tensor3D {
+    let effective_ks = (kernel_size - 1) * dilation + 1;
+    let padding = effective_ks - stride;
+
+    let length = input.d2;
+    let padding_total = padding;
+    let n_frames_f = (length as f64 - kernel_size as f64 + padding_total as f64)
+        / stride as f64
+        + 1.0;
+    let ideal_length =
+        ((n_frames_f.ceil() as usize) - 1) * stride + (kernel_size - padding_total);
+    let extra_padding = if ideal_length > length {
+        ideal_length - length
+    } else {
+        0
+    };
+
+    // Fast path for pointwise (k=1): no padding needed, direct GEMM
+    if groups == 1 && kernel_size == 1 && stride == 1 && input.d0 == 1 {
+        let in_ch = input.d1;
+        let in_len = input.d2;
+        let mut output = pool.get_tensor(1, out_ch, in_len);
+        unsafe {
+            cblas_sgemm(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                out_ch as i32,
+                in_len as i32,
+                in_ch as i32,
+                1.0,
+                weight.as_ptr(),
+                in_ch as i32,
+                input.data.as_ptr(),
+                in_len as i32,
+                0.0,
+                output.data.as_mut_ptr(),
+                in_len as i32,
+            );
+        }
+        if !bias.is_empty() {
+            for oc in 0..out_ch {
+                let bias_val = bias[oc];
+                let row_start = oc * in_len;
+                for ot in 0..in_len {
+                    output.data[row_start + ot] += bias_val;
+                }
+            }
+        }
+        return output;
+    }
+
+    // Fast path: groups=1, kernel_size>1, batch=1, stride=1
+    if groups == 1 && kernel_size > 1 && input.d0 == 1 && stride == 1 {
+        let in_ch = input.d1;
+        let in_len = input.d2;
+        let pad_left = padding;
+        let pad_right = extra_padding;
+        let padded_len = in_len + pad_left + pad_right;
+        let out_len = (padded_len - effective_ks) / stride + 1;
+
+        // Build padded input via fast channel-wise memcpy (pooled)
+        let mut padded_data = pool.get(in_ch * padded_len);
+        for ic in 0..in_ch {
+            let src_start = ic * in_len;
+            let dst_start = ic * padded_len + pad_left;
+            padded_data[dst_start..dst_start + in_len]
+                .copy_from_slice(&input.data[src_start..src_start + in_len]);
+        }
+
+        // Extract per-tap weight slices (pooled)
+        let mut w_slices = pool.get(kernel_size * out_ch * in_ch);
+        for k in 0..kernel_size {
+            for oc in 0..out_ch {
+                for ic in 0..in_ch {
+                    w_slices[k * out_ch * in_ch + oc * in_ch + ic] =
+                        weight[oc * in_ch * kernel_size + ic * kernel_size + k];
+                }
+            }
+        }
+
+        // Accumulate output (pooled)
+        let mut output = pool.get_tensor(1, out_ch, out_len);
+
+        for k in 0..kernel_size {
+            let shift = k * dilation;
+            let beta = if k == 0 { 0.0f32 } else { 1.0f32 };
+            unsafe {
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR,
+                    CBLAS_NO_TRANS,
+                    CBLAS_NO_TRANS,
+                    out_ch as i32,
+                    out_len as i32,
+                    in_ch as i32,
+                    1.0,
+                    w_slices[k * out_ch * in_ch..].as_ptr(),
+                    in_ch as i32,
+                    padded_data[shift..].as_ptr(),
+                    padded_len as i32,
+                    beta,
+                    output.data.as_mut_ptr(),
+                    out_len as i32,
+                );
+            }
+        }
+
+        // Return temp buffers to pool
+        pool.put(padded_data);
+        pool.put(w_slices);
+
+        // Add bias
+        if !bias.is_empty() {
+            for oc in 0..out_ch {
+                let bias_val = bias[oc];
+                let row_start = oc * out_len;
+                for ot in 0..out_len {
+                    output.data[row_start + ot] += bias_val;
+                }
+            }
+        }
+
+        return output;
+    }
+
+    // Fallback: use non-pooled path (rare in DAC decode — only if groups>1 or strided)
+    let padded = pad1d_zeros(input, padding, extra_padding);
+    conv1d(
+        &padded,
+        weight,
+        bias,
+        out_ch,
+        in_ch_per_group,
+        kernel_size,
+        stride,
+        dilation,
+        groups,
+    )
+}
+
+/// ConvTranspose1d with buffer reuse from ScratchPool.
+/// Only supports dilation=1, groups=1 (all DAC decoder call sites).
+fn conv_transpose1d_pooled(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    pool: &mut ScratchPool,
+) -> Tensor3D {
+    let batch = input.d0;
+    assert_eq!(input.d1, in_ch);
+    let in_len = input.d2;
+    let out_len = (in_len - 1) * stride + kernel_size; // dilation=1
+
+    let mut output = pool.get_tensor(batch, out_ch, out_len);
+
+    for b in 0..batch {
+        // GEMM: gemm_out = weight^T @ input_batch
+        let gemm_m = out_ch * kernel_size;
+        let gemm_n = in_len;
+        let gemm_k = in_ch;
+
+        let input_offset = b * in_ch * in_len;
+        let mut gemm_out = pool.get(gemm_m * gemm_n);
+
+        unsafe {
+            cblas_sgemm(
+                CBLAS_ROW_MAJOR,
+                CBLAS_TRANS,
+                CBLAS_NO_TRANS,
+                gemm_m as i32,
+                gemm_n as i32,
+                gemm_k as i32,
+                1.0,
+                weight.as_ptr(),
+                gemm_m as i32,
+                input.data[input_offset..].as_ptr(),
+                in_len as i32,
+                0.0,
+                gemm_out.as_mut_ptr(),
+                gemm_n as i32,
+            );
+        }
+
+        // col2im: scatter gemm_out into output (dilation=1 fast path)
+        let out_b_offset = b * out_ch * out_len;
+        for oc in 0..out_ch {
+            let out_ch_offset = out_b_offset + oc * out_len;
+            let gemm_oc_offset = oc * kernel_size * in_len;
+            for k in 0..kernel_size {
+                let gemm_row_offset = gemm_oc_offset + k * in_len;
+                for it in 0..in_len {
+                    let ot = it * stride + k;
+                    output.data[out_ch_offset + ot] += gemm_out[gemm_row_offset + it];
+                }
+            }
+        }
+
+        // Add bias
+        if !bias.is_empty() {
+            for oc in 0..out_ch {
+                let bias_val = bias[oc];
+                let out_ch_offset = out_b_offset + oc * out_len;
+                for ot in 0..out_len {
+                    output.data[out_ch_offset + ot] += bias_val;
+                }
+            }
+        }
+
+        pool.put(gemm_out);
+    }
+
+    output
+}
+
+/// Unpad (trim) a Tensor3D along the last dimension, with buffer reuse.
+fn unpad1d_pooled(x: &Tensor3D, pad_left: usize, pad_right: usize, pool: &mut ScratchPool) -> Tensor3D {
+    let new_len = x.d2 - pad_left - pad_right;
+    let mut out = pool.get_tensor(x.d0, x.d1, new_len);
+    for b in 0..x.d0 {
+        for c in 0..x.d1 {
+            let src_start = (b * x.d1 + c) * x.d2 + pad_left;
+            let dst_start = (b * x.d1 + c) * new_len;
+            out.data[dst_start..dst_start + new_len]
+                .copy_from_slice(&x.data[src_start..src_start + new_len]);
+        }
+    }
+    out
+}
+
+/// CausalConvTranspose1d with buffer reuse from ScratchPool.
+fn causal_conv_transpose1d_pooled(
+    input: &Tensor3D,
+    weight: &[f32],
+    bias: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    pool: &mut ScratchPool,
+) -> Tensor3D {
+    let x = conv_transpose1d_pooled(input, weight, bias, in_ch, out_ch, kernel_size, stride, pool);
+    let pad = kernel_size - stride;
+    let padding_right = pad;
+    let result = unpad1d_pooled(&x, 0, padding_right, pool);
+    pool.put_tensor(x);
+    result
+}
+
+/// ResidualUnit with buffer reuse from ScratchPool.
+fn residual_unit_pooled(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    dim: usize,
+    dilation: usize,
+    pool: &mut ScratchPool,
+) -> Tensor3D {
+    // block.0 = Snake1d(dim)
+    let alpha0 = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let x = snake_activation_fast_pooled(input, &alpha0, pool);
+
+    // block.1 = CausalWNConv1d(dim, dim, kernel_size=7, dilation=dilation)
+    let (w1, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b1 = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let x2 = causal_conv1d_pooled(&x, &w1, &b1, dim, dim, 7, 1, dilation, 1, pool);
+    pool.put_tensor(x); // snake output no longer needed
+
+    // block.2 = Snake1d(dim)
+    let alpha2 = codec.load_1d(&format!("{}.block.2.alpha", prefix));
+    let x3 = snake_activation_fast_pooled(&x2, &alpha2, pool);
+    pool.put_tensor(x2); // conv output no longer needed
+
+    // block.3 = CausalWNConv1d(dim, dim, kernel_size=1)
+    let (w3, _, _, _) = codec.load_3d(&format!("{}.block.3.conv.weight", prefix));
+    let b3 = codec.load_1d(&format!("{}.block.3.conv.bias", prefix));
+    let mut y = causal_conv1d_pooled(&x3, &w3, &b3, dim, dim, 1, 1, 1, 1, pool);
+    pool.put_tensor(x3); // snake output no longer needed
+
+    // Residual: add input into y in-place (avoids tensor_add allocation)
+    let pad = input.d2 as isize - y.d2 as isize;
+    if pad > 0 {
+        // Causal: only add first y.d2 elements from each channel
+        for c in 0..y.d1 {
+            let y_start = c * y.d2;
+            let x_start = c * input.d2;
+            for t in 0..y.d2 {
+                y.data[y_start + t] += input.data[x_start + t];
+            }
+        }
+    } else {
+        for i in 0..y.data.len() {
+            y.data[i] += input.data[i];
+        }
+    }
+    y
+}
+
+/// DecoderBlock with buffer reuse from ScratchPool.
+fn decoder_block_pooled(
+    input: &Tensor3D,
+    codec: &CodecBin,
+    prefix: &str,
+    input_dim: usize,
+    output_dim: usize,
+    stride: usize,
+    pool: &mut ScratchPool,
+) -> Tensor3D {
+    // block.0 = Snake1d(input_dim)
+    let alpha = codec.load_1d(&format!("{}.block.0.alpha", prefix));
+    let x = snake_activation_fast_pooled(input, &alpha, pool);
+
+    // block.1 = CausalWNConvTranspose1d
+    let kernel_size = 2 * stride;
+    let (w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+    let b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+    let x2 = causal_conv_transpose1d_pooled(&x, &w, &b, input_dim, output_dim, kernel_size, stride, pool);
+    pool.put_tensor(x); // snake output no longer needed
+
+    // block.2 = ResidualUnit(output_dim, dilation=1)
+    let x3 = residual_unit_pooled(&x2, codec, &format!("{}.block.2", prefix), output_dim, 1, pool);
+    pool.put_tensor(x2); // conv_transpose output no longer needed
+
+    // block.3 = ResidualUnit(output_dim, dilation=3)
+    let x4 = residual_unit_pooled(&x3, codec, &format!("{}.block.3", prefix), output_dim, 3, pool);
+    pool.put_tensor(x3);
+
+    // block.4 = ResidualUnit(output_dim, dilation=9)
+    let x5 = residual_unit_pooled(&x4, codec, &format!("{}.block.4", prefix), output_dim, 9, pool);
+    pool.put_tensor(x4);
+
+    x5
+}
+
 /// CPU-only DAC decode: identical to dac_decode but uses CPU snake_activation_fast
 /// and decoder_block instead of GPU variants. This allows DAC to run on a background
 /// thread while the GPU is busy with the next chunk's decode.
+/// Uses ScratchPool for buffer reuse to reduce allocation overhead in the decoder blocks.
 fn dac_decode_cpu(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
     let t_len = all_codes.len();
 
@@ -8358,10 +9062,12 @@ fn dac_decode_cpu(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
     // Quantizer upsample (CPU-only)
     let z_q = quantizer_upsample(&z_q, &codec, 1024);
 
-    // Decoder (CPU path: decoder_block instead of decoder_block_gpu)
+    // Decoder (CPU path with ScratchPool for buffer reuse)
+    let mut pool = ScratchPool::new();
+
     let (w0, _, _, _) = codec.load_3d("decoder.model.0.conv.weight");
     let b0 = codec.load_1d("decoder.model.0.conv.bias");
-    let mut dx = causal_conv1d(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1);
+    let mut dx = causal_conv1d_pooled(&z_q, &w0, &b0, 1536, 1024, 7, 1, 1, 1, &mut pool);
 
     let block_configs: [(usize, usize, usize); 4] = [
         (1536, 768, 8),
@@ -8370,18 +9076,25 @@ fn dac_decode_cpu(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
         (192, 96, 2),
     ];
     for (i, (in_dim, out_dim_b, stride)) in block_configs.iter().enumerate() {
-        dx = decoder_block(&dx, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride);
+        let prev = dx;
+        dx = decoder_block_pooled(&prev, &codec, &format!("decoder.model.{}", i + 1), *in_dim, *out_dim_b, *stride, &mut pool);
+        pool.put_tensor(prev); // return previous block's output to pool
     }
 
-    // Final Snake (CPU) + Conv + Tanh
+    // Final Snake (pooled) + Conv (pooled) + Tanh
     let alpha_final = codec.load_1d("decoder.model.5.alpha");
-    dx = snake_activation_fast(&dx, &alpha_final);
+    let snake_out = snake_activation_fast_pooled(&dx, &alpha_final, &mut pool);
+    pool.put_tensor(dx);
     let (wf, _, _, _) = codec.load_3d("decoder.model.6.conv.weight");
     let bf = codec.load_1d("decoder.model.6.conv.bias");
-    dx = causal_conv1d(&dx, &wf, &bf, 1, 96, 7, 1, 1, 1);
-    dx = tanh_activation(&dx);
+    let mut final_conv = causal_conv1d_pooled(&snake_out, &wf, &bf, 1, 96, 7, 1, 1, 1, &mut pool);
+    pool.put_tensor(snake_out);
+    // Tanh in-place
+    for v in final_conv.data.iter_mut() {
+        *v = v.tanh();
+    }
 
-    dx.data
+    final_conv.data
 }
 
 fn run_generate(config: &GenerateConfig) {
@@ -8511,6 +9224,7 @@ fn run_generate(config: &GenerateConfig) {
 
     // Load codec once for DAC decode (Arc for sharing with background DAC threads)
     let codec = std::sync::Arc::new(CodecBin::open(&config.export_dir));
+    codec.warmup_dac_cache();
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
@@ -8569,7 +9283,7 @@ fn run_generate(config: &GenerateConfig) {
     }
 
     // Compute freqs_cis with global max_seq_len (large enough for any chunk)
-    let max_text_len = 50; // generous upper bound for text tokens per chunk
+    let max_text_len = 500; // upper bound for text tokens (full text, no chunking)
     let global_max_seq = ref_prefix_len + max_text_len + config.max_tokens + 10;
     let freqs_cis = precompute_freqs_cis(global_max_seq, HEAD_DIM, ROPE_BASE);
 
@@ -8625,20 +9339,29 @@ fn run_generate(config: &GenerateConfig) {
     let mut pending_dac: Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = None;
 
     /// Collect the result from a pending DAC background thread, appending audio to all_audio.
+    /// Applies a crossfade between chunks to smooth transitions.
     fn collect_pending_dac(
         pending: &mut Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)>,
         all_audio: &mut Vec<f32>,
-        silence_gap_samples: usize,
+        _silence_gap_samples: usize,
     ) {
         if let Some((prev_chunk_idx, handle)) = pending.take() {
             let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
             println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
                 prev_chunk_idx + 1, dac_ms, chunk_audio.len(),
                 chunk_audio.len() as f64 / 44100.0);
-            if prev_chunk_idx > 0 {
-                all_audio.extend(std::iter::repeat(0.0f32).take(silence_gap_samples));
+            if prev_chunk_idx > 0 && !all_audio.is_empty() && !chunk_audio.is_empty() {
+                // Crossfade: overlap last N samples of previous chunk with first N of new chunk
+                let crossfade_samples = 2205.min(all_audio.len()).min(chunk_audio.len()); // 50ms @ 44.1kHz
+                let start = all_audio.len() - crossfade_samples;
+                for i in 0..crossfade_samples {
+                    let t = i as f32 / crossfade_samples as f32; // 0..1
+                    all_audio[start + i] = all_audio[start + i] * (1.0 - t) + chunk_audio[i] * t;
+                }
+                all_audio.extend(&chunk_audio[crossfade_samples..]);
+            } else {
+                all_audio.extend(&chunk_audio);
             }
-            all_audio.extend(&chunk_audio);
         }
     }
 
@@ -8708,33 +9431,39 @@ fn run_generate(config: &GenerateConfig) {
         let hidden_normed = gpu.read_f32(&normed_buf, DIM);
         let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
 
-        // Autoregressive generation
-        // Suppress <|im_end|> until we've generated enough tokens for the text.
-        // Speech-to-text ratio is ~4-6x, so min_tokens = text_tokens * 4.
-        let min_tokens = text_tokens.len() * 4;
+        // Autoregressive generation — matching Python reference exactly
+        // Python tracks previous_tokens as (num_codebooks+1, seq_len) 2D array.
+        // Semantic rep penalty uses ~1 token (very weak); codebook rep penalty uses 16-token window.
         let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
         let mut current_pos = prompt_len;
         let mut last_semantic: usize = 0;
         let mut repeat_count: usize = 0;
-        const MAX_REPEAT: usize = 20; // bail out if same token repeats 20x
+        const MAX_REPEAT: usize = 20;
+        // Per-codebook previous token history: [0]=semantic, [1..=NUM_CODEBOOKS]=codebooks
+        let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
         let gen_start = Instant::now();
         for step in 0..config.max_tokens {
-            // Suppress im_end before min_tokens by setting its logit to -inf
-            if step < min_tokens {
-                current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
-            }
-
+            // Semantic rep penalty: Python uses previous_tokens[:, 0] which gives ~1 meaningful
+            // semantic token (rest are codebook values indexing irrelevant vocab positions).
+            // Match this by using a window of 1 for semantic sampling.
+            let sem_window: Vec<usize> = if let Some(&last) = prev_tokens_2d[0].last() {
+                vec![last]
+            } else {
+                vec![]
+            };
             let semantic_token = sample_logits(
                 &current_logits,
                 config.temperature,
                 config.top_k,
                 config.top_p,
                 &mut rng,
+                if sem_window.is_empty() { None } else { Some(&sem_window) },
             );
+            prev_tokens_2d[0].push(semantic_token);
 
             if semantic_token == tokenizer.im_end_id {
-                println!("  Step {}: <im_end> (min_tokens={}). {} tokens generated.", step, min_tokens, step);
+                println!("  Step {}: <im_end>. {} tokens generated.", step, step);
                 break;
             }
 
@@ -8750,61 +9479,71 @@ fn run_generate(config: &GenerateConfig) {
                 last_semantic = semantic_token;
             }
 
-            // Fast AR: generate 10 codebook indices
-            let codebook_0 = if semantic_token >= tokenizer.semantic_begin_id
-                && semantic_token <= tokenizer.semantic_begin_id + 4095
-            {
-                (semantic_token - tokenizer.semantic_begin_id) as i64
-            } else {
-                0i64
-            };
+            let is_semantic = semantic_token >= tokenizer.semantic_begin_id
+                && semantic_token <= tokenizer.semantic_begin_id + 4095;
 
-            let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
+            let mut codebook_indices: Vec<i64> = Vec::new();
+            if is_semantic {
+                // Fast AR: generate 10 codebook indices
+                let codebook_0 = (semantic_token - tokenizer.semantic_begin_id) as i64;
 
-            // Codebook 0: run 4 fast layers (no output projection needed)
-            let freq_slice_0: Vec<f32> = fast_freqs_cis
-                .slice(s![0..1, .., ..])
-                .iter()
-                .cloned()
-                .collect();
-            let _fast_h = run_fast_decode_all_layers_gpu(
-                &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
-                &mut fast_kv_caches, 0, &fast_scratch, step,
-                None, None,
-            );
+                let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
 
-            let mut codebook_indices: Vec<i64> = vec![codebook_0];
-            for codebook_idx in 1..NUM_CODEBOOKS {
-                let prev_token = *codebook_indices.last().unwrap() as usize;
-                let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
-                let freq_slice: Vec<f32> = fast_freqs_cis
-                    .slice(s![codebook_idx..codebook_idx + 1, .., ..])
+                // Codebook 0: run 4 fast layers (no output projection needed)
+                let freq_slice_0: Vec<f32> = fast_freqs_cis
+                    .slice(s![0..1, .., ..])
                     .iter()
                     .cloned()
                     .collect();
-                // Batched: 4 fast layers + rms_norm + output projection in ONE command buffer
-                let fast_logits = run_fast_decode_all_layers_gpu(
-                    &gpu, &emb, &fast_gpu_layers, &freq_slice,
-                    &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
-                    Some(&fast_norm_w_buf), Some(&fast_output_buf),
+                let _fast_h = run_fast_decode_all_layers_gpu(
+                    &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
+                    &mut fast_kv_caches, 0, &fast_scratch, step,
+                    None, None,
                 );
-                let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng);
-                codebook_indices.push(token as i64);
+
+                codebook_indices.push(codebook_0);
+                // Store codebook 0 in prev_tokens_2d[1] (row 1 = codebook 0)
+                prev_tokens_2d[1].push(codebook_0 as usize);
+                for codebook_idx in 1..NUM_CODEBOOKS {
+                    let prev_token = *codebook_indices.last().unwrap() as usize;
+                    let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
+                    let freq_slice: Vec<f32> = fast_freqs_cis
+                        .slice(s![codebook_idx..codebook_idx + 1, .., ..])
+                        .iter()
+                        .cloned()
+                        .collect();
+                    // Batched: 4 fast layers + rms_norm + output projection in ONE command buffer
+                    let fast_logits = run_fast_decode_all_layers_gpu(
+                        &gpu, &emb, &fast_gpu_layers, &freq_slice,
+                        &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
+                        Some(&fast_norm_w_buf), Some(&fast_output_buf),
+                    );
+                    // Codebook rep penalty: 16-token window per codebook (matching Python)
+                    let cb_row = &prev_tokens_2d[codebook_idx + 1];
+                    let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
+                    let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng,
+                        if cb_window.is_empty() { None } else { Some(cb_window) });
+                    codebook_indices.push(token as i64);
+                    // Store in per-codebook history (row codebook_idx+1)
+                    prev_tokens_2d[codebook_idx + 1].push(token);
+                }
+
+                chunk_codes.push(codebook_indices.clone());
+
+                if step < 3 || step % 20 == 0 {
+                    println!("  Step {}: semantic={} cb={:?}", step, semantic_token, codebook_indices);
+                }
+            } else {
+                if step < 3 || step % 20 == 0 {
+                    println!("  Step {}: skipping non-semantic token {}", step, semantic_token);
+                }
             }
 
-            chunk_codes.push(codebook_indices.clone());
-
-            if step < 3 || step % 20 == 0 {
-                println!("  Step {}: semantic={} cb={:?}", step, semantic_token, codebook_indices);
-            }
-
-            // Prepare next slow AR step
+            // Prepare next slow AR step (ALWAYS runs, even for non-semantic)
             let mut new_embedding = vec![0.0f32; DIM];
             for d in 0..DIM {
                 new_embedding[d] = embeddings[[semantic_token, d]];
             }
-            let is_semantic = semantic_token >= tokenizer.semantic_begin_id
-                && semantic_token <= tokenizer.semantic_begin_id + 4095;
             if is_semantic {
                 for cb in 0..NUM_CODEBOOKS {
                     let cb_token = codebook_indices[cb] as usize;
@@ -9077,6 +9816,7 @@ fn run_stream(config: &GenerateConfig) {
 
     // Load codec once for DAC decode (Arc for sharing with background DAC threads)
     let codec = std::sync::Arc::new(CodecBin::open(&config.export_dir));
+    codec.warmup_dac_cache();
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
@@ -9338,30 +10078,33 @@ fn run_stream(config: &GenerateConfig) {
         let hidden_normed = gpu.read_f32(&normed_buf, DIM);
         let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
 
-        // Autoregressive generation
-        let min_tokens = text_tokens.len() * 4;
+        // Autoregressive generation — matching Python reference exactly
         let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
         let mut current_pos = prompt_len;
         let mut last_semantic: usize = 0;
         let mut repeat_count: usize = 0;
         const MAX_REPEAT: usize = 20;
+        let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
         let gen_start = Instant::now();
         for step in 0..config.max_tokens {
-            if step < min_tokens {
-                current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
-            }
-
+            let sem_window: Vec<usize> = if let Some(&last) = prev_tokens_2d[0].last() {
+                vec![last]
+            } else {
+                vec![]
+            };
             let semantic_token = sample_logits(
                 &current_logits,
                 config.temperature,
                 config.top_k,
                 config.top_p,
                 &mut rng,
+                if sem_window.is_empty() { None } else { Some(&sem_window) },
             );
+            prev_tokens_2d[0].push(semantic_token);
 
             if semantic_token == tokenizer.im_end_id {
-                println!("  Step {}: <im_end> (min_tokens={}). {} tokens generated.", step, min_tokens, step);
+                println!("  Step {}: <im_end>. {} tokens generated.", step, step);
                 break;
             }
 
@@ -9376,58 +10119,66 @@ fn run_stream(config: &GenerateConfig) {
                 last_semantic = semantic_token;
             }
 
-            let codebook_0 = if semantic_token >= tokenizer.semantic_begin_id
-                && semantic_token <= tokenizer.semantic_begin_id + 4095
-            {
-                (semantic_token - tokenizer.semantic_begin_id) as i64
-            } else {
-                0i64
-            };
+            let is_semantic = semantic_token >= tokenizer.semantic_begin_id
+                && semantic_token <= tokenizer.semantic_begin_id + 4095;
 
-            let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
+            let mut codebook_indices: Vec<i64> = Vec::new();
+            if is_semantic {
+                // Fast AR: generate 10 codebook indices
+                let codebook_0 = (semantic_token - tokenizer.semantic_begin_id) as i64;
 
-            let freq_slice_0: Vec<f32> = fast_freqs_cis
-                .slice(s![0..1, .., ..])
-                .iter()
-                .cloned()
-                .collect();
-            let _fast_h = run_fast_decode_all_layers_gpu(
-                &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
-                &mut fast_kv_caches, 0, &fast_scratch, step,
-                None, None,
-            );
+                let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
 
-            let mut codebook_indices: Vec<i64> = vec![codebook_0];
-            for codebook_idx in 1..NUM_CODEBOOKS {
-                let prev_token = *codebook_indices.last().unwrap() as usize;
-                let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
-                let freq_slice: Vec<f32> = fast_freqs_cis
-                    .slice(s![codebook_idx..codebook_idx + 1, .., ..])
+                let freq_slice_0: Vec<f32> = fast_freqs_cis
+                    .slice(s![0..1, .., ..])
                     .iter()
                     .cloned()
                     .collect();
-                let fast_logits = run_fast_decode_all_layers_gpu(
-                    &gpu, &emb, &fast_gpu_layers, &freq_slice,
-                    &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
-                    Some(&fast_norm_w_buf), Some(&fast_output_buf),
+                let _fast_h = run_fast_decode_all_layers_gpu(
+                    &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
+                    &mut fast_kv_caches, 0, &fast_scratch, step,
+                    None, None,
                 );
-                let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng);
-                codebook_indices.push(token as i64);
+
+                codebook_indices.push(codebook_0);
+                prev_tokens_2d[1].push(codebook_0 as usize);
+                for codebook_idx in 1..NUM_CODEBOOKS {
+                    let prev_token = *codebook_indices.last().unwrap() as usize;
+                    let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
+                    let freq_slice: Vec<f32> = fast_freqs_cis
+                        .slice(s![codebook_idx..codebook_idx + 1, .., ..])
+                        .iter()
+                        .cloned()
+                        .collect();
+                    let fast_logits = run_fast_decode_all_layers_gpu(
+                        &gpu, &emb, &fast_gpu_layers, &freq_slice,
+                        &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
+                        Some(&fast_norm_w_buf), Some(&fast_output_buf),
+                    );
+                    let cb_row = &prev_tokens_2d[codebook_idx + 1];
+                    let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
+                    let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng,
+                        if cb_window.is_empty() { None } else { Some(cb_window) });
+                    codebook_indices.push(token as i64);
+                    prev_tokens_2d[codebook_idx + 1].push(token);
+                }
+
+                chunk_codes.push(codebook_indices.clone());
+
+                if step < 3 || step % 20 == 0 {
+                    println!("  Step {}: semantic={} cb={:?}", step, semantic_token, codebook_indices);
+                }
+            } else {
+                if step < 3 || step % 20 == 0 {
+                    println!("  Step {}: skipping non-semantic token {}", step, semantic_token);
+                }
             }
 
-            chunk_codes.push(codebook_indices.clone());
-
-            if step < 3 || step % 20 == 0 {
-                println!("  Step {}: semantic={} cb={:?}", step, semantic_token, codebook_indices);
-            }
-
-            // Prepare next slow AR step
+            // Prepare next slow AR step (ALWAYS runs, even for non-semantic)
             let mut new_embedding = vec![0.0f32; DIM];
             for d in 0..DIM {
                 new_embedding[d] = embeddings[[semantic_token, d]];
             }
-            let is_semantic = semantic_token >= tokenizer.semantic_begin_id
-                && semantic_token <= tokenizer.semantic_begin_id + 4095;
             if is_semantic {
                 for cb in 0..NUM_CODEBOOKS {
                     let cb_token = codebook_indices[cb] as usize;
@@ -9962,9 +10713,9 @@ fn main() {
     let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
     let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
     let mut max_tokens: usize = 5000;
-    let mut temperature: f32 = 0.65;
-    let mut top_k: usize = 256;
-    let mut top_p: f32 = 0.8;
+    let mut temperature: f32 = 0.7;
+    let mut top_k: usize = 0;  // unused, Python has no top-k
+    let mut top_p: f32 = 0.7;
     let mut seed: u64 = 42;
 
     let mut i = 1;
