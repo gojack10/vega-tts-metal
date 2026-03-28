@@ -9431,34 +9431,35 @@ fn run_generate(config: &GenerateConfig) {
         let hidden_normed = gpu.read_f32(&normed_buf, DIM);
         let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
 
-        // Autoregressive generation — matching Python reference exactly
-        // Python tracks previous_tokens as (num_codebooks+1, seq_len) 2D array.
-        // Semantic rep penalty uses ~1 token (very weak); codebook rep penalty uses 16-token window.
+        // Autoregressive generation
+        // Semantic rep penalty: 4-token window (balances between Python's ~1 and our old 16)
+        // Codebook rep penalty: 16-token window per codebook (matching Python)
+        // min_tokens=10: prevents immediate stops on short chunks
         let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
         let mut current_pos = prompt_len;
         let mut last_semantic: usize = 0;
         let mut repeat_count: usize = 0;
         const MAX_REPEAT: usize = 20;
-        // Per-codebook previous token history: [0]=semantic, [1..=NUM_CODEBOOKS]=codebooks
+        const MIN_TOKENS: usize = 10;
         let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
         let gen_start = Instant::now();
         for step in 0..config.max_tokens {
-            // Semantic rep penalty: Python uses previous_tokens[:, 0] which gives ~1 meaningful
-            // semantic token (rest are codebook values indexing irrelevant vocab positions).
-            // Match this by using a window of 1 for semantic sampling.
-            let sem_window: Vec<usize> = if let Some(&last) = prev_tokens_2d[0].last() {
-                vec![last]
-            } else {
-                vec![]
-            };
+            // Suppress im_end before MIN_TOKENS
+            if step < MIN_TOKENS {
+                current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
+            }
+
+            // Semantic rep penalty: 4-token sliding window
+            let sem_hist = &prev_tokens_2d[0];
+            let sem_window: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
             let semantic_token = sample_logits(
                 &current_logits,
                 config.temperature,
                 config.top_k,
                 config.top_p,
                 &mut rng,
-                if sem_window.is_empty() { None } else { Some(&sem_window) },
+                if sem_window.is_empty() { None } else { Some(sem_window) },
             );
             prev_tokens_2d[0].push(semantic_token);
 
@@ -10078,28 +10079,30 @@ fn run_stream(config: &GenerateConfig) {
         let hidden_normed = gpu.read_f32(&normed_buf, DIM);
         let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
 
-        // Autoregressive generation — matching Python reference exactly
+        // Autoregressive generation
         let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
         let mut current_pos = prompt_len;
         let mut last_semantic: usize = 0;
         let mut repeat_count: usize = 0;
         const MAX_REPEAT: usize = 20;
+        const MIN_TOKENS: usize = 10;
         let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
         let gen_start = Instant::now();
         for step in 0..config.max_tokens {
-            let sem_window: Vec<usize> = if let Some(&last) = prev_tokens_2d[0].last() {
-                vec![last]
-            } else {
-                vec![]
-            };
+            if step < MIN_TOKENS {
+                current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
+            }
+
+            let sem_hist = &prev_tokens_2d[0];
+            let sem_window: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
             let semantic_token = sample_logits(
                 &current_logits,
                 config.temperature,
                 config.top_k,
                 config.top_p,
                 &mut rng,
-                if sem_window.is_empty() { None } else { Some(&sem_window) },
+                if sem_window.is_empty() { None } else { Some(sem_window) },
             );
             prev_tokens_2d[0].push(semantic_token);
 
