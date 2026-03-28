@@ -682,36 +682,35 @@ kernel void bf16_gemm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // ── Write results to C ──
-    // Use shared memory as scratch to store float results, then copy to device.
-    // Alternatively, store directly to device memory with bounds checking.
-    //
-    // Each SIMD group writes its 4×4 grid of 8×8 tiles to C[M, N].
-    // We use a threadgroup float scratch to stage results, then write to device.
-    threadgroup float Cs[BM * BN];
+    // ── Write results directly to device memory ──
+    // Each SIMD group writes its 4×4 grid of 8×8 tiles directly to C[M, N].
+    // Interior tiles use simdgroup_store; edge tiles use per-lane thread_elements().
+    // No threadgroup scratch needed — threadgroup memory is just 4KB (As + Bs).
 
     uint out_row_base = tg_row + wm * (BM / WM);
     uint out_col_base = tg_col + wn * (BN / WN);
 
     for (uint i = 0; i < TM; i++) {
         for (uint j = 0; j < TN; j++) {
-            // Store 8×8 accumulator to threadgroup memory
-            uint local_row = wm * (BM / WM) + i * 8;
-            uint local_col = wn * (BN / WN) + j * 8;
-            simdgroup_store(acc[i][j], Cs + local_row * BN + local_col, BN);
-        }
-    }
+            uint row = out_row_base + i * 8;
+            uint col = out_col_base + j * 8;
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Cooperative copy from threadgroup to device with bounds checking
-    for (uint idx = thread_idx; idx < BM * BN; idx += 128) {
-        uint row = idx / BN;
-        uint col = idx % BN;
-        uint global_row = tg_row + row;
-        uint global_col = tg_col + col;
-        if (global_row < M && global_col < N) {
-            C[(uint64_t)global_row * N + global_col] = Cs[row * BN + col];
+            if (row + 8 <= M && col + 8 <= N) {
+                // Interior tile: direct simdgroup_store to device memory
+                simdgroup_store(acc[i][j], C + (uint64_t)row * N + col, N);
+            } else {
+                // Edge tile: per-lane write via thread_elements() — no barriers,
+                // no threadgroup scratch. Each lane in the SIMD group holds 2
+                // elements of the 8×8 matrix at positions determined by lane ID.
+                // M-series mapping: lane t → row t/4, cols (t%4)*2 and (t%4)*2+1
+                auto elems = acc[i][j].thread_elements();
+                uint lr = simd_lane_id / 4;
+                uint lc = (simd_lane_id % 4) * 2;
+                uint gr = row + lr;
+                uint gc = col + lc;
+                if (gr < M && gc < N)       C[(uint64_t)gr * N + gc]       = elems[0];
+                if (gr < M && gc + 1 < N)   C[(uint64_t)gr * N + gc + 1]   = elems[1];
+            }
         }
     }
 }
