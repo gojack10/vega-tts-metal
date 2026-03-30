@@ -126,3 +126,6 @@ export/t2/
 export/t3/
 export/t5/
 export/t6/
+
+# Chunked output logs
+chunks.jsonl
