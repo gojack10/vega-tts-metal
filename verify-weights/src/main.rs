@@ -9391,7 +9391,7 @@ fn run_generate(config: &GenerateConfig) {
         let mut final_gen_ms: f64 = 0.0;
         let mut final_restore_and_prefill_ms: f64 = 0.0;
         let mut final_prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
-        let chunk_max_tokens = (chunk_text.len() as f64 * 1.5).max(50.0) as usize;
+        let chunk_max_tokens = (chunk_text.len() as f64 * 4.0).max(50.0) as usize;
         let effective_max = chunk_max_tokens.min(config.max_tokens);
 
         for attempt in 0..3u32 {
