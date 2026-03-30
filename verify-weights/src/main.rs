@@ -2449,14 +2449,14 @@ impl GpuContext {
             std::mem::size_of::<u32>() as u64,
             &n as *const u32 as *const std::ffi::c_void,
         );
-        // simdgroup_matrix GEMM: 64×64 tiles, 128 threads (4 SIMD groups) per threadgroup
-        let bm: u64 = 64;
-        let bn: u64 = 64;
-        let num_groups_x = (n as u64 + bn - 1) / bn;
-        let num_groups_y = (m as u64 + bm - 1) / bm;
+        // 16×16 tiles: ceil(N/16) × ceil(M/16) threadgroups, 16×16 threads each
+        let tile_m: u64 = 16;
+        let tile_n: u64 = 16;
+        let num_groups_x = (n as u64 + tile_n - 1) / tile_n;
+        let num_groups_y = (m as u64 + tile_m - 1) / tile_m;
         enc.dispatch_thread_groups(
             metal::MTLSize::new(num_groups_x, num_groups_y, 1),
-            metal::MTLSize::new(128, 1, 1),
+            metal::MTLSize::new(tile_n, tile_m, 1),
         );
         enc.end_encoding();
     }
@@ -8422,6 +8422,7 @@ struct GenerateConfig {
     top_k: usize,
     top_p: f32,
     seed: u64,
+    dump_chunks: bool,
 }
 
 /// Split text into sentence chunks for independent generation.
@@ -9119,9 +9120,8 @@ fn run_generate(config: &GenerateConfig) {
     let ref_t_len = ref_shape[1];
     let ref_codes_raw: Vec<i64> = ref_codes_nd.into_raw_vec();
 
-    // ========== STEP 2.5: CHUNK TEXT ==========
     let chunks = chunk_text(&config.text);
-    println!("\nText chunked into {} sentence(s):", chunks.len());
+    println!("\nChunked text: {} chunks from {} chars", chunks.len(), config.text.len());
     for (i, c) in chunks.iter().enumerate() {
         println!("  [{}]: \"{}\"", i, c);
     }
@@ -9231,13 +9231,35 @@ fn run_generate(config: &GenerateConfig) {
     let mut total_tokens = 0usize;
     let silence_gap_samples = (0.3 * 44100.0) as usize; // 0.3s silence between chunks
 
+    // --dump-chunks: per-chunk statistics accumulator
+    // Each entry stores stats that are known at decode time; dac_ms and audio info are filled in
+    // when the DAC result is collected.
+    struct ChunkStats {
+        chunk_idx: usize,
+        text: String,
+        text_tokens: usize,
+        semantic_tokens: usize,
+        im_end_step: usize,
+        decode_ms: f64,
+        prefill_ms: f64,
+        semantic_token_ids: Vec<usize>,
+        // Filled in when DAC result is collected:
+        dac_ms: f64,
+        audio_samples: usize,
+        audio_duration_s: f64,
+    }
+    let mut chunk_stats_list: Vec<ChunkStats> = Vec::new();
+    let dump_dir = config.output.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+
     // ========== STEP 4A: REFERENCE PREFIX (once, reused for all chunks) ==========
     println!("\nStep 4A: Building reference prefix...");
 
-    // Reference prefix: [interleave] [speaker:0] [220 ref codes] [im_end] [speaker:0]
+    // Reference prefix: [interleave] [speaker:0] [ref_text] [ref_audio_codes] [im_end] [speaker:0]
+    let ref_text_tokens = tokenizer.encode("After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.");
     let mut ref_prefix_row0: Vec<i64> = Vec::new();
     ref_prefix_row0.push(tokenizer.interleave_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
+    for &t in &ref_text_tokens { ref_prefix_row0.push(t as i64); }
     let vq_start = ref_prefix_row0.len();
     for t in 0..ref_t_len {
         ref_prefix_row0.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
@@ -9246,7 +9268,7 @@ fn run_generate(config: &GenerateConfig) {
     ref_prefix_row0.push(tokenizer.im_end_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
     let ref_prefix_len = ref_prefix_row0.len();
-    println!("  Reference prefix: {} tokens (vq range {}..{})", ref_prefix_len, vq_start, vq_end);
+    println!("  Reference prefix: {} tokens ({} ref_text + vq range {}..{})", ref_prefix_len, ref_text_tokens.len(), vq_start, vq_end);
 
     // Multi-codebook version for the reference prefix
     let mut ref_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; ref_prefix_len]; NUM_CODEBOOKS + 1];
@@ -9283,7 +9305,7 @@ fn run_generate(config: &GenerateConfig) {
     }
 
     // Compute freqs_cis with global max_seq_len (large enough for any chunk)
-    let max_text_len = 500; // upper bound for text tokens (full text, no chunking)
+    let max_text_len = 50;
     let global_max_seq = ref_prefix_len + max_text_len + config.max_tokens + 10;
     let freqs_cis = precompute_freqs_cis(global_max_seq, HEAD_DIM, ROPE_BASE);
 
@@ -9340,154 +9362,191 @@ fn run_generate(config: &GenerateConfig) {
 
     /// Collect the result from a pending DAC background thread, appending audio to all_audio.
     /// Applies a crossfade between chunks to smooth transitions.
+    /// Returns (raw_chunk_audio, dac_ms) if a pending result was collected, for dump-chunks support.
     fn collect_pending_dac(
         pending: &mut Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)>,
         all_audio: &mut Vec<f32>,
         _silence_gap_samples: usize,
-    ) {
+    ) -> Option<(Vec<f32>, f64)> {
         if let Some((prev_chunk_idx, handle)) = pending.take() {
             let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
             println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
                 prev_chunk_idx + 1, dac_ms, chunk_audio.len(),
                 chunk_audio.len() as f64 / 44100.0);
-            if prev_chunk_idx > 0 && !all_audio.is_empty() && !chunk_audio.is_empty() {
-                // Crossfade: overlap last N samples of previous chunk with first N of new chunk
-                let crossfade_samples = 2205.min(all_audio.len()).min(chunk_audio.len()); // 50ms @ 44.1kHz
-                let start = all_audio.len() - crossfade_samples;
-                for i in 0..crossfade_samples {
-                    let t = i as f32 / crossfade_samples as f32; // 0..1
-                    all_audio[start + i] = all_audio[start + i] * (1.0 - t) + chunk_audio[i] * t;
-                }
-                all_audio.extend(&chunk_audio[crossfade_samples..]);
-            } else {
-                all_audio.extend(&chunk_audio);
+            if prev_chunk_idx > 0 && !all_audio.is_empty() {
+                // 100ms silence gap between chunks
+                let silence_samples = (0.1 * 44100.0) as usize; // 4410 samples
+                all_audio.extend(std::iter::repeat(0.0f32).take(silence_samples));
             }
+            all_audio.extend(&chunk_audio);
+            Some((chunk_audio, dac_ms))
+        } else {
+            None
         }
     }
 
     for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
         println!("\n========== Chunk {}/{}: \"{}\" ==========", chunk_idx + 1, chunks.len(), chunk_text);
-        let chunk_start = Instant::now();
 
-        // Restore KV caches from snapshot (reset to reference prefix state)
-        restore_kv_caches(&mut slow_kv_caches, &kv_snapshot);
+        // Collect previous chunk's DAC BEFORE retry loop (only once)
+        let prev_dac_result = collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
+        // --dump-chunks: write previous chunk's WAV and fill in DAC stats
+        if config.dump_chunks {
+            if let Some((prev_audio, prev_dac_ms)) = &prev_dac_result {
+                if let Some(prev_stats) = chunk_stats_list.last_mut() {
+                    prev_stats.dac_ms = *prev_dac_ms;
+                    prev_stats.audio_samples = prev_audio.len();
+                    prev_stats.audio_duration_s = prev_audio.len() as f64 / 44100.0;
+                }
+                let chunk_wav_path = dump_dir.join(format!("chunk_{:02}.wav", chunk_stats_list.last().map(|s| s.chunk_idx).unwrap_or(0)));
+                write_wav(&chunk_wav_path, prev_audio, 44100);
+                println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
+            }
+        }
 
-        // Encode text tokens for this chunk
+        // Encode text tokens for this chunk (only once, outside retry loop)
         let text_tokens = tokenizer.encode(chunk_text);
         let text_len = text_tokens.len();
         println!("  Text tokens: {} tokens", text_len);
 
-        // Compute embeddings for ONLY the text tokens (plain vocab lookup, no codebook embeddings)
-        let mut x_text = Array2::<f32>::zeros((text_len, DIM));
-        for (t, &token_id) in text_tokens.iter().enumerate() {
-            for d in 0..DIM {
-                x_text[[t, d]] = embeddings[[token_id as usize, d]];
-            }
-        }
+        let min_expected = (chunk_text.len() as f64 * 0.9) as usize;
+        let mut final_chunk_codes: Vec<Vec<i64>> = Vec::new();
+        let mut final_gen_ms: f64 = 0.0;
+        let mut final_restore_and_prefill_ms: f64 = 0.0;
+        let mut final_prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
+        let chunk_max_tokens = (chunk_text.len() as f64 * 1.5).max(50.0) as usize;
+        let effective_max = chunk_max_tokens.min(config.max_tokens);
 
-        // Slice freqs_cis for text token positions [ref_prefix_len .. ref_prefix_len + text_len]
-        let text_freqs: Vec<f32> = freqs_cis
-            .slice(s![ref_prefix_len..ref_prefix_len + text_len, .., ..])
-            .iter()
-            .cloned()
-            .collect();
-        let text_freqs_gpu = gpu.upload_f32(&text_freqs);
-
-        // Prefill text tokens through 28 layers (all-GPU path)
-        let text_prefill_start = Instant::now();
-        let x_text_flat = x_text.as_slice().unwrap();
-        let mut xt_gpu_a = gpu.upload_f32(x_text_flat);
-        let mut xt_gpu_b = gpu.alloc_buffer((text_len * DIM * 4) as u64);
-
-        for layer_idx in 0..N_LAYERS {
-            prefill_slow_layer_gpu_with_cache_metal(
-                &gpu,
-                &xt_gpu_a,
-                &xt_gpu_b,
-                &gpu_layers[layer_idx],
-                &prefill_scratch,
-                &mut slow_kv_caches[layer_idx],
-                &text_freqs_gpu,
-                text_len as u32,
-                layer_idx,
-            );
-            // Swap: output becomes next layer's input
-            std::mem::swap(&mut xt_gpu_a, &mut xt_gpu_b);
-        }
-        // After the loop, xt_gpu_a holds the final output
-        let x_text_out_flat = gpu.read_f32(&xt_gpu_a, text_len * DIM);
-        let x_text = Array2::from_shape_vec((text_len, DIM), x_text_out_flat)
-            .expect("reshape text prefill output");
-        let _text_prefill_ms = text_prefill_start.elapsed().as_secs_f64() * 1000.0;
-        let restore_and_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-        println!("  Restore + text prefill (GPU): {:.0}ms ({} text tokens)", restore_and_prefill_ms, text_len);
-
-        // Initial logits from last hidden state of x_text
-        let prompt_len = ref_prefix_len + text_len;
-        let mut last_hidden: Vec<f32> = x_text.row(text_len - 1).to_vec();
-        let hidden_buf = gpu.upload_f32(&last_hidden);
-        let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
-        gpu.gpu_rms_norm(&hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
-        let hidden_normed = gpu.read_f32(&normed_buf, DIM);
-        let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
-
-        // Autoregressive generation
-        // Semantic rep penalty: 4-token window (balances between Python's ~1 and our old 16)
-        // Codebook rep penalty: 16-token window per codebook (matching Python)
-        // min_tokens=10: prevents immediate stops on short chunks
-        let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
-        let mut current_pos = prompt_len;
-        let mut last_semantic: usize = 0;
-        let mut repeat_count: usize = 0;
-        const MAX_REPEAT: usize = 20;
-        const MIN_TOKENS: usize = 10;
-        let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
-
-        let gen_start = Instant::now();
-        for step in 0..config.max_tokens {
-            // Suppress im_end before MIN_TOKENS
-            if step < MIN_TOKENS {
-                current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                println!("  [Retry {}/3] chunk {} produced {} tokens (expected >= {}), re-seeding...",
+                    attempt, chunk_idx, final_chunk_codes.len(), min_expected);
+                rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed + chunk_idx as u64 * 1000 + attempt as u64);
             }
 
-            // Semantic rep penalty: 4-token sliding window
-            let sem_hist = &prev_tokens_2d[0];
-            let sem_window: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
-            let semantic_token = sample_logits(
-                &current_logits,
-                config.temperature,
-                config.top_k,
-                config.top_p,
-                &mut rng,
-                if sem_window.is_empty() { None } else { Some(sem_window) },
-            );
-            prev_tokens_2d[0].push(semantic_token);
+            let chunk_start = Instant::now();
 
-            if semantic_token == tokenizer.im_end_id {
-                println!("  Step {}: <im_end>. {} tokens generated.", step, step);
-                break;
+            // Restore KV caches from snapshot (reset to reference prefix state)
+            restore_kv_caches(&mut slow_kv_caches, &kv_snapshot);
+
+            // Compute embeddings for ONLY the text tokens (plain vocab lookup, no codebook embeddings)
+            let mut x_text = Array2::<f32>::zeros((text_len, DIM));
+            for (t, &token_id) in text_tokens.iter().enumerate() {
+                for d in 0..DIM {
+                    x_text[[t, d]] = embeddings[[token_id as usize, d]];
+                }
             }
 
-            // Repetition bailout
-            if semantic_token == last_semantic {
-                repeat_count += 1;
-                if repeat_count >= MAX_REPEAT {
-                    println!("  Step {}: repetition bailout (token {} repeated {}x). Stopping.", step, semantic_token, repeat_count);
+            // Slice freqs_cis for text token positions [ref_prefix_len .. ref_prefix_len + text_len]
+            let text_freqs: Vec<f32> = freqs_cis
+                .slice(s![ref_prefix_len..ref_prefix_len + text_len, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+            let text_freqs_gpu = gpu.upload_f32(&text_freqs);
+
+            // Prefill text tokens through 28 layers (all-GPU path)
+            let text_prefill_start = Instant::now();
+            let x_text_flat = x_text.as_slice().unwrap();
+            let mut xt_gpu_a = gpu.upload_f32(x_text_flat);
+            let mut xt_gpu_b = gpu.alloc_buffer((text_len * DIM * 4) as u64);
+
+            for layer_idx in 0..N_LAYERS {
+                prefill_slow_layer_gpu_with_cache_metal(
+                    &gpu,
+                    &xt_gpu_a,
+                    &xt_gpu_b,
+                    &gpu_layers[layer_idx],
+                    &prefill_scratch,
+                    &mut slow_kv_caches[layer_idx],
+                    &text_freqs_gpu,
+                    text_len as u32,
+                    layer_idx,
+                );
+                // Swap: output becomes next layer's input
+                std::mem::swap(&mut xt_gpu_a, &mut xt_gpu_b);
+            }
+            // After the loop, xt_gpu_a holds the final output
+            let x_text_out_flat = gpu.read_f32(&xt_gpu_a, text_len * DIM);
+            let x_text = Array2::from_shape_vec((text_len, DIM), x_text_out_flat)
+                .expect("reshape text prefill output");
+            let _text_prefill_ms = text_prefill_start.elapsed().as_secs_f64() * 1000.0;
+            let restore_and_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+            println!("  Restore + text prefill (GPU): {:.0}ms ({} text tokens)", restore_and_prefill_ms, text_len);
+
+            // Initial logits from last hidden state of x_text
+            let prompt_len = ref_prefix_len + text_len;
+            let mut last_hidden: Vec<f32> = x_text.row(text_len - 1).to_vec();
+            let hidden_buf = gpu.upload_f32(&last_hidden);
+            let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+            gpu.gpu_rms_norm(&hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+            let hidden_normed = gpu.read_f32(&normed_buf, DIM);
+            let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
+
+            // Autoregressive generation
+            // Semantic rep penalty: 4-token window (balances between Python's ~1 and our old 16)
+            // Codebook rep penalty: 16-token window per codebook (matching Python)
+            // min_tokens=10: prevents immediate stops on short chunks
+            let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
+            let mut current_pos = prompt_len;
+            let mut last_semantic: usize = 0;
+            let mut repeat_count: usize = 0;
+            const MAX_REPEAT: usize = 20;
+            const MIN_TOKENS: usize = 10;
+            let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
+
+            let gen_start = Instant::now();
+            let mut reached_end = false;
+            for step in 0..effective_max {
+                // Suppress im_end before MIN_TOKENS
+                if step < MIN_TOKENS {
+                    current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
+                }
+
+                // Semantic rep penalty: 1-token window (matches Python reference)
+                let sem_hist = &prev_tokens_2d[0];
+                let sem_window: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
+                let semantic_token = sample_logits(
+                    &current_logits,
+                    config.temperature,
+                    config.top_k,
+                    config.top_p,
+                    &mut rng,
+                    if sem_window.is_empty() { None } else { Some(sem_window) },
+                );
+                prev_tokens_2d[0].push(semantic_token);
+
+                if semantic_token == tokenizer.im_end_id {
+                    println!("  Step {}: <im_end>. {} tokens generated.", step, step);
+                    reached_end = true;
                     break;
                 }
-            } else {
-                repeat_count = 0;
-                last_semantic = semantic_token;
-            }
 
-            let is_semantic = semantic_token >= tokenizer.semantic_begin_id
-                && semantic_token <= tokenizer.semantic_begin_id + 4095;
+                // Repetition bailout
+                if semantic_token == last_semantic {
+                    repeat_count += 1;
+                    if repeat_count >= MAX_REPEAT {
+                        println!("  Step {}: repetition bailout (token {} repeated {}x). Stopping.", step, semantic_token, repeat_count);
+                        reached_end = true;
+                        break;
+                    }
+                } else {
+                    repeat_count = 0;
+                    last_semantic = semantic_token;
+                }
 
-            let mut codebook_indices: Vec<i64> = Vec::new();
-            if is_semantic {
-                // Fast AR: generate 10 codebook indices
-                let codebook_0 = (semantic_token - tokenizer.semantic_begin_id) as i64;
+                let is_semantic = semantic_token >= tokenizer.semantic_begin_id
+                    && semantic_token <= tokenizer.semantic_begin_id + 4095;
 
+                // Fast AR: generate 10 codebook indices (runs for both semantic and non-semantic)
+                // For non-semantic tokens, codebook_0 is clamped to 0 (matching Python's a[a < 0] = 0)
+                let codebook_0 = if is_semantic {
+                    (semantic_token - tokenizer.semantic_begin_id) as i64
+                } else {
+                    0i64
+                };
+
+                let mut codebook_indices: Vec<i64> = Vec::new();
                 let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
 
                 // Codebook 0: run 4 fast layers (no output projection needed)
@@ -9532,66 +9591,108 @@ fn run_generate(config: &GenerateConfig) {
                 chunk_codes.push(codebook_indices.clone());
 
                 if step < 3 || step % 20 == 0 {
-                    println!("  Step {}: semantic={} cb={:?}", step, semantic_token, codebook_indices);
+                    println!("  Step {}: {}semantic={} cb={:?}", step, if is_semantic { "" } else { "NON-" }, semantic_token, codebook_indices);
                 }
-            } else {
-                if step < 3 || step % 20 == 0 {
-                    println!("  Step {}: skipping non-semantic token {}", step, semantic_token);
-                }
-            }
 
-            // Prepare next slow AR step (ALWAYS runs, even for non-semantic)
-            let mut new_embedding = vec![0.0f32; DIM];
-            for d in 0..DIM {
-                new_embedding[d] = embeddings[[semantic_token, d]];
-            }
-            if is_semantic {
-                for cb in 0..NUM_CODEBOOKS {
-                    let cb_token = codebook_indices[cb] as usize;
-                    let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                // Prepare next slow AR step
+                let mut new_embedding = vec![0.0f32; DIM];
+                for d in 0..DIM {
+                    new_embedding[d] = embeddings[[semantic_token, d]];
+                }
+                // Codebook embeddings + scaling ONLY for semantic tokens (Python zeros these for non-semantic)
+                if is_semantic {
+                    for cb in 0..NUM_CODEBOOKS {
+                        let cb_token = codebook_indices[cb] as usize;
+                        let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                        for d in 0..DIM {
+                            new_embedding[d] += codebook_embeddings_2d[[emb_row, d]];
+                        }
+                    }
                     for d in 0..DIM {
-                        new_embedding[d] += codebook_embeddings_2d[[emb_row, d]];
+                        new_embedding[d] *= scale_factor;
                     }
                 }
-                for d in 0..DIM {
-                    new_embedding[d] *= scale_factor;
-                }
+
+                let freqs_at_pos: Vec<f32> = freqs_cis
+                    .slice(s![current_pos..current_pos + 1, .., ..])
+                    .iter()
+                    .cloned()
+                    .collect();
+                // All 28 slow layers in a SINGLE GPU command buffer (1 sync instead of 28)
+                last_hidden = run_slow_decode_all_layers_gpu(
+                    &gpu, &new_embedding, &gpu_layers, &freqs_at_pos,
+                    &mut slow_kv_caches, &slow_scratch, step,
+                );
+
+                let h_buf = gpu.upload_f32(&last_hidden);
+                let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+                gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+                let h_normed = gpu.read_f32(&normed_buf, DIM);
+                current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+
+                current_pos += 1;
+            }
+            if !reached_end {
+                println!("  Max tokens cap ({}) reached for {} chars. Stopping.", effective_max, chunk_text.len());
             }
 
-            let freqs_at_pos: Vec<f32> = freqs_cis
-                .slice(s![current_pos..current_pos + 1, .., ..])
-                .iter()
-                .cloned()
-                .collect();
-            // All 28 slow layers in a SINGLE GPU command buffer (1 sync instead of 28)
-            last_hidden = run_slow_decode_all_layers_gpu(
-                &gpu, &new_embedding, &gpu_layers, &freqs_at_pos,
-                &mut slow_kv_caches, &slow_scratch, step,
-            );
+            final_gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
+            final_restore_and_prefill_ms = restore_and_prefill_ms;
+            final_prev_tokens_2d = prev_tokens_2d;
 
-            let h_buf = gpu.upload_f32(&last_hidden);
-            let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
-            gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
-            let h_normed = gpu.read_f32(&normed_buf, DIM);
-            current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
-
-            current_pos += 1;
+            if chunk_codes.len() >= min_expected || attempt == 2 {
+                final_chunk_codes = chunk_codes;
+                break;
+            }
+            final_chunk_codes = chunk_codes; // save in case all attempts fail
         }
 
-        let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
-        let chunk_tokens = chunk_codes.len();
+        let chunk_tokens = final_chunk_codes.len();
+        let im_end_step = final_prev_tokens_2d[0].len(); // total slow AR steps (includes im_end if hit)
         total_tokens += chunk_tokens;
-        println!("  Decode: {} tokens in {:.0}ms ({:.0}ms/tok)", chunk_tokens, gen_ms,
-            if chunk_tokens > 0 { gen_ms / chunk_tokens as f64 } else { 0.0 });
+        println!("  Decode: {} tokens in {:.0}ms ({:.0}ms/tok)", chunk_tokens, final_gen_ms,
+            if chunk_tokens > 0 { final_gen_ms / chunk_tokens as f64 } else { 0.0 });
 
-        if chunk_codes.is_empty() {
+        // Collect semantic token IDs for dump-chunks (row 0 of prev_tokens_2d)
+        let semantic_token_ids: Vec<usize> = final_prev_tokens_2d[0].clone();
+
+        if final_chunk_codes.is_empty() {
             println!("  WARNING: No codes generated for this chunk!");
+            if config.dump_chunks {
+                chunk_stats_list.push(ChunkStats {
+                    chunk_idx,
+                    text: chunk_text.clone(),
+                    text_tokens: text_len,
+                    semantic_tokens: chunk_tokens,
+                    im_end_step,
+                    decode_ms: final_gen_ms,
+                    prefill_ms: final_restore_and_prefill_ms,
+                    semantic_token_ids,
+                    dac_ms: 0.0,
+                    audio_samples: 0,
+                    audio_duration_s: 0.0,
+                });
+            }
         } else {
-            // Before spawning this chunk's DAC, collect any pending DAC from previous chunk
-            // (it should be done by now since decode took ~seconds)
-            collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
+            // Push current chunk stats (dac_ms/audio filled in when DAC completes)
+            if config.dump_chunks {
+                chunk_stats_list.push(ChunkStats {
+                    chunk_idx,
+                    text: chunk_text.clone(),
+                    text_tokens: text_len,
+                    semantic_tokens: chunk_tokens,
+                    im_end_step,
+                    decode_ms: final_gen_ms,
+                    prefill_ms: final_restore_and_prefill_ms,
+                    semantic_token_ids,
+                    dac_ms: 0.0,
+                    audio_samples: 0,
+                    audio_duration_s: 0.0,
+                });
+            }
 
             // Spawn DAC decode on background CPU thread (pipelined with next chunk's GPU decode)
+            let chunk_codes = final_chunk_codes;
             let codec_clone = std::sync::Arc::clone(&codec);
             let dac_start = Instant::now();
             println!("  [Pipeline] Spawning background DAC for chunk {}...", chunk_idx + 1);
@@ -9605,7 +9706,49 @@ fn run_generate(config: &GenerateConfig) {
     }
 
     // Collect final pending DAC result
-    collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
+    let final_dac_result = collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
+
+    // --dump-chunks: write final chunk WAV and fill in DAC stats
+    if config.dump_chunks {
+        if let Some((final_audio, final_dac_ms)) = final_dac_result {
+            if let Some(last_stats) = chunk_stats_list.last_mut() {
+                last_stats.dac_ms = final_dac_ms;
+                last_stats.audio_samples = final_audio.len();
+                last_stats.audio_duration_s = final_audio.len() as f64 / 44100.0;
+            }
+            let chunk_wav_path = dump_dir.join(format!("chunk_{:02}.wav", chunk_stats_list.last().map(|s| s.chunk_idx).unwrap_or(0)));
+            write_wav(&chunk_wav_path, &final_audio, 44100);
+            println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
+        }
+
+        // Write chunks.jsonl manifest
+        let jsonl_path = dump_dir.join("chunks.jsonl");
+        let mut jsonl_file = fs::File::create(&jsonl_path).expect("cannot create chunks.jsonl");
+        use std::io::Write as IoWrite;
+        for stats in &chunk_stats_list {
+            let ms_per_tok = if stats.semantic_tokens > 0 {
+                stats.decode_ms / stats.semantic_tokens as f64
+            } else {
+                0.0
+            };
+            let json_obj = serde_json::json!({
+                "chunk_idx": stats.chunk_idx,
+                "text": stats.text,
+                "text_tokens": stats.text_tokens,
+                "semantic_tokens": stats.semantic_tokens,
+                "im_end_step": stats.im_end_step,
+                "decode_ms": (stats.decode_ms * 10.0).round() / 10.0,
+                "ms_per_tok": (ms_per_tok * 10.0).round() / 10.0,
+                "dac_ms": (stats.dac_ms * 10.0).round() / 10.0,
+                "audio_samples": stats.audio_samples,
+                "audio_duration_s": (stats.audio_duration_s * 100.0).round() / 100.0,
+                "prefill_ms": (stats.prefill_ms * 10.0).round() / 10.0,
+                "semantic_token_ids": stats.semantic_token_ids,
+            });
+            writeln!(jsonl_file, "{}", json_obj).expect("failed to write chunks.jsonl line");
+        }
+        println!("\n  [dump-chunks] Wrote {} ({} entries)", jsonl_path.display(), chunk_stats_list.len());
+    }
 
     // ========== STEP 5: WRITE WAV ==========
     println!("\nStep 5: Writing WAV...");
@@ -9827,9 +9970,12 @@ fn run_stream(config: &GenerateConfig) {
     // ========== STEP 4A: REFERENCE PREFIX ==========
     println!("\nStep 4A: Building reference prefix...");
 
+    // Reference prefix: [interleave] [speaker:0] [ref_text] [ref_audio_codes] [im_end] [speaker:0]
+    let ref_text_tokens = tokenizer.encode("After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.");
     let mut ref_prefix_row0: Vec<i64> = Vec::new();
     ref_prefix_row0.push(tokenizer.interleave_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
+    for &t in &ref_text_tokens { ref_prefix_row0.push(t as i64); }
     let vq_start = ref_prefix_row0.len();
     for t in 0..ref_t_len {
         ref_prefix_row0.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
@@ -9838,7 +9984,7 @@ fn run_stream(config: &GenerateConfig) {
     ref_prefix_row0.push(tokenizer.im_end_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
     let ref_prefix_len = ref_prefix_row0.len();
-    println!("  Reference prefix: {} tokens (vq range {}..{})", ref_prefix_len, vq_start, vq_end);
+    println!("  Reference prefix: {} tokens ({} ref_text + vq range {}..{})", ref_prefix_len, ref_text_tokens.len(), vq_start, vq_end);
 
     let mut ref_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; ref_prefix_len]; NUM_CODEBOOKS + 1];
     for t in 0..ref_prefix_len { ref_prefix_multi[0][t] = ref_prefix_row0[t]; }
@@ -10088,8 +10234,12 @@ fn run_stream(config: &GenerateConfig) {
         const MIN_TOKENS: usize = 10;
         let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
+        let chunk_max_tokens = (chunk_text_str.len() as f64 * 1.5).max(50.0) as usize;
+        let effective_max = chunk_max_tokens.min(config.max_tokens);
+
         let gen_start = Instant::now();
-        for step in 0..config.max_tokens {
+        let mut reached_end = false;
+        for step in 0..effective_max {
             if step < MIN_TOKENS {
                 current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
             }
@@ -10108,6 +10258,7 @@ fn run_stream(config: &GenerateConfig) {
 
             if semantic_token == tokenizer.im_end_id {
                 println!("  Step {}: <im_end>. {} tokens generated.", step, step);
+                reached_end = true;
                 break;
             }
 
@@ -10115,6 +10266,7 @@ fn run_stream(config: &GenerateConfig) {
                 repeat_count += 1;
                 if repeat_count >= MAX_REPEAT {
                     println!("  Step {}: repetition bailout (token {} repeated {}x). Stopping.", step, semantic_token, repeat_count);
+                    reached_end = true;
                     break;
                 }
             } else {
@@ -10125,63 +10277,63 @@ fn run_stream(config: &GenerateConfig) {
             let is_semantic = semantic_token >= tokenizer.semantic_begin_id
                 && semantic_token <= tokenizer.semantic_begin_id + 4095;
 
+            // Fast AR: generate 10 codebook indices (runs for both semantic and non-semantic)
+            // For non-semantic tokens, codebook_0 is clamped to 0 (matching Python's a[a < 0] = 0)
+            let codebook_0 = if is_semantic {
+                (semantic_token - tokenizer.semantic_begin_id) as i64
+            } else {
+                0i64
+            };
+
             let mut codebook_indices: Vec<i64> = Vec::new();
-            if is_semantic {
-                // Fast AR: generate 10 codebook indices
-                let codebook_0 = (semantic_token - tokenizer.semantic_begin_id) as i64;
+            let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
 
-                let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
+            let freq_slice_0: Vec<f32> = fast_freqs_cis
+                .slice(s![0..1, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+            let _fast_h = run_fast_decode_all_layers_gpu(
+                &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
+                &mut fast_kv_caches, 0, &fast_scratch, step,
+                None, None,
+            );
 
-                let freq_slice_0: Vec<f32> = fast_freqs_cis
-                    .slice(s![0..1, .., ..])
+            codebook_indices.push(codebook_0);
+            prev_tokens_2d[1].push(codebook_0 as usize);
+            for codebook_idx in 1..NUM_CODEBOOKS {
+                let prev_token = *codebook_indices.last().unwrap() as usize;
+                let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
+                let freq_slice: Vec<f32> = fast_freqs_cis
+                    .slice(s![codebook_idx..codebook_idx + 1, .., ..])
                     .iter()
                     .cloned()
                     .collect();
-                let _fast_h = run_fast_decode_all_layers_gpu(
-                    &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
-                    &mut fast_kv_caches, 0, &fast_scratch, step,
-                    None, None,
+                let fast_logits = run_fast_decode_all_layers_gpu(
+                    &gpu, &emb, &fast_gpu_layers, &freq_slice,
+                    &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
+                    Some(&fast_norm_w_buf), Some(&fast_output_buf),
                 );
-
-                codebook_indices.push(codebook_0);
-                prev_tokens_2d[1].push(codebook_0 as usize);
-                for codebook_idx in 1..NUM_CODEBOOKS {
-                    let prev_token = *codebook_indices.last().unwrap() as usize;
-                    let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
-                    let freq_slice: Vec<f32> = fast_freqs_cis
-                        .slice(s![codebook_idx..codebook_idx + 1, .., ..])
-                        .iter()
-                        .cloned()
-                        .collect();
-                    let fast_logits = run_fast_decode_all_layers_gpu(
-                        &gpu, &emb, &fast_gpu_layers, &freq_slice,
-                        &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
-                        Some(&fast_norm_w_buf), Some(&fast_output_buf),
-                    );
-                    let cb_row = &prev_tokens_2d[codebook_idx + 1];
-                    let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
-                    let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng,
-                        if cb_window.is_empty() { None } else { Some(cb_window) });
-                    codebook_indices.push(token as i64);
-                    prev_tokens_2d[codebook_idx + 1].push(token);
-                }
-
-                chunk_codes.push(codebook_indices.clone());
-
-                if step < 3 || step % 20 == 0 {
-                    println!("  Step {}: semantic={} cb={:?}", step, semantic_token, codebook_indices);
-                }
-            } else {
-                if step < 3 || step % 20 == 0 {
-                    println!("  Step {}: skipping non-semantic token {}", step, semantic_token);
-                }
+                let cb_row = &prev_tokens_2d[codebook_idx + 1];
+                let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
+                let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng,
+                    if cb_window.is_empty() { None } else { Some(cb_window) });
+                codebook_indices.push(token as i64);
+                prev_tokens_2d[codebook_idx + 1].push(token);
             }
 
-            // Prepare next slow AR step (ALWAYS runs, even for non-semantic)
+            chunk_codes.push(codebook_indices.clone());
+
+            if step < 3 || step % 20 == 0 {
+                println!("  Step {}: {}semantic={} cb={:?}", step, if is_semantic { "" } else { "NON-" }, semantic_token, codebook_indices);
+            }
+
+            // Prepare next slow AR step
             let mut new_embedding = vec![0.0f32; DIM];
             for d in 0..DIM {
                 new_embedding[d] = embeddings[[semantic_token, d]];
             }
+            // Codebook embeddings + scaling ONLY for semantic tokens (Python zeros these for non-semantic)
             if is_semantic {
                 for cb in 0..NUM_CODEBOOKS {
                     let cb_token = codebook_indices[cb] as usize;
@@ -10212,6 +10364,9 @@ fn run_stream(config: &GenerateConfig) {
             current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
 
             current_pos += 1;
+        }
+        if !reached_end {
+            println!("  Max tokens cap ({}) reached for {} chars. Stopping.", effective_max, chunk_text_str.len());
         }
 
         let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
@@ -10716,10 +10871,11 @@ fn main() {
     let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
     let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
     let mut max_tokens: usize = 5000;
-    let mut temperature: f32 = 0.7;
+    let mut temperature: f32 = 0.6;
     let mut top_k: usize = 0;  // unused, Python has no top-k
     let mut top_p: f32 = 0.7;
     let mut seed: u64 = 42;
+    let mut dump_chunks: bool = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -10768,12 +10924,15 @@ fn main() {
                 i += 1;
                 seed = args[i].parse().expect("bad --seed");
             }
+            "--dump-chunks" => {
+                dump_chunks = true;
+            }
             _ => {
                 eprintln!("Unknown arg: {}", args[i]);
                 eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate|stream]");
                 eprintln!("       [--text TEXT] [--output FILE] [--reference-codes FILE]");
                 eprintln!("       [--checkpoint-dir DIR] [--max-tokens N] [--temperature F]");
-                eprintln!("       [--top-k N] [--top-p F] [--seed N]");
+                eprintln!("       [--top-k N] [--top-p F] [--seed N] [--dump-chunks]");
                 std::process::exit(1);
             }
         }
@@ -10803,6 +10962,7 @@ fn main() {
                 top_k,
                 top_p,
                 seed,
+                dump_chunks,
             };
             run_generate(&config);
         }
@@ -10818,6 +10978,7 @@ fn main() {
                 top_k,
                 top_p,
                 seed,
+                dump_chunks,
             };
             run_stream(&config);
         }
