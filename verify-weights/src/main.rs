@@ -5778,13 +5778,15 @@ fn out_proj_conv1d(input: &Tensor3D, weight: &[f32], bias: &[f32], out_dim: usiz
 }
 
 /// Write WAV file (PCM 16-bit, mono, 44100 Hz)
+/// Writes to a .tmp file first, then atomically renames to avoid serving partial files.
 fn write_wav(path: &PathBuf, samples: &[f32], sample_rate: u32) {
     use std::io::Write;
     let num_samples = samples.len();
     let data_size = num_samples * 2;
     let file_size = 36 + data_size;
 
-    let mut f = fs::File::create(path).expect("cannot create wav file");
+    let tmp_path = path.with_extension("wav.tmp");
+    let mut f = fs::File::create(&tmp_path).expect("cannot create wav file");
     f.write_all(b"RIFF").unwrap();
     f.write_all(&(file_size as u32).to_le_bytes()).unwrap();
     f.write_all(b"WAVE").unwrap();
@@ -5804,6 +5806,8 @@ fn write_wav(path: &PathBuf, samples: &[f32], sample_rate: u32) {
         let i16_val = (clamped * 32767.0) as i16;
         f.write_all(&i16_val.to_le_bytes()).unwrap();
     }
+    drop(f);
+    fs::rename(&tmp_path, path).expect("cannot rename tmp wav to final path");
 }
 
 fn run_t6(export_dir: &PathBuf) {
@@ -9668,9 +9672,16 @@ fn run_generate(config: &GenerateConfig) {
             let codec_clone = std::sync::Arc::clone(&codec);
             let dac_start = Instant::now();
             println!("  [Pipeline] Spawning background DAC for chunk {}...", chunk_idx + 1);
+            let dump_dir_clone = dump_dir.clone();
+            let do_dump = config.dump_chunks;
             let handle = std::thread::spawn(move || {
                 let audio = dac_decode_cpu(&chunk_codes, &codec_clone);
                 let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
+                if do_dump {
+                    let chunk_wav_path = dump_dir_clone.join(format!("chunk_{:02}.wav", chunk_idx));
+                    write_wav(&chunk_wav_path, &audio, 44100);
+                    println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
+                }
                 (audio, dac_ms)
             });
             dac_handles.push((chunk_idx, handle));
@@ -9688,16 +9699,13 @@ fn run_generate(config: &GenerateConfig) {
             let silence_samples = (0.1 * 44100.0) as usize;
             all_audio.extend(std::iter::repeat(0.0f32).take(silence_samples));
         }
-        // --dump-chunks: fill in DAC stats and write chunk WAV
+        // --dump-chunks: fill in DAC stats (WAV already written eagerly in the DAC thread)
         if config.dump_chunks {
             if let Some(stats) = chunk_stats_list.iter_mut().find(|s| s.chunk_idx == chunk_idx) {
                 stats.dac_ms = dac_ms;
                 stats.audio_samples = chunk_audio.len();
                 stats.audio_duration_s = chunk_audio.len() as f64 / 44100.0;
             }
-            let chunk_wav_path = dump_dir.join(format!("chunk_{:02}.wav", chunk_idx));
-            write_wav(&chunk_wav_path, &chunk_audio, 44100);
-            println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
         }
         all_audio.extend(&chunk_audio);
     }

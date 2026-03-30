@@ -1,0 +1,529 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
+"""Ad-hoc TTS server for Fish Speech. Seamless chunk-streaming to iOS Safari.
+
+Usage:
+    uv run serve.py
+
+Then in another terminal:
+    cloudflared tunnel --url http://localhost:8787
+"""
+
+import json
+import struct
+import subprocess
+import threading
+import time
+import uuid
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+BINARY = str(ROOT / "verify-weights" / "target" / "release" / "verify-weights")
+WORK_DIR = str(ROOT / "verify-weights")
+PORT = 8787
+
+_gen_lock = threading.Lock()
+_jobs: dict = {}
+
+
+def _build_concat_wav(tmp_dir: Path) -> bytes:
+    """Read all chunk_XX.wav files in order, concatenate PCM, return single WAV."""
+    chunk_files = sorted(tmp_dir.glob("chunk_*.wav"))
+    if not chunk_files:
+        return b""
+
+    all_pcm = bytearray()
+    silence = b"\x00\x00" * int(0.1 * 44100)  # 100ms silence
+
+    for i, f in enumerate(chunk_files):
+        data = f.read_bytes()
+        if len(data) > 44:
+            if i > 0:
+                all_pcm.extend(silence)
+            all_pcm.extend(data[44:])
+
+    data_size = len(all_pcm)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + data_size, b"WAVE",
+        b"fmt ", 16, 1, 1, 44100, 44100 * 2, 2, 16,
+        b"data", data_size,
+    )
+    return bytes(header) + bytes(all_pcm)
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fish TTS</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: auto; overflow: auto; -webkit-overflow-scrolling: touch; }
+body { font-family: -apple-system, system-ui, sans-serif; background: #1a1a2e; color: #e0e0e0; padding: 16px; padding-bottom: 100px; }
+h1 { font-size: 22px; margin-bottom: 12px; color: #7fdbca; }
+textarea { width: 100%; height: 150px; font-size: 16px; padding: 12px; border-radius: 8px; border: 1px solid #444; background: #16213e; color: #e0e0e0; resize: vertical; -webkit-appearance: none; }
+.btn { width: 100%; padding: 16px; font-size: 18px; font-weight: 600; border: none; border-radius: 8px; margin-top: 12px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+#genBtn { background: #0f3460; color: #7fdbca; }
+#genBtn:disabled { background: #333; color: #666; }
+#pauseBtn { background: #1a1a3e; color: #7fdbca; border: 1px solid #7fdbca; display: none; }
+#status { margin-top: 14px; font-size: 15px; color: #aaa; min-height: 22px; }
+#progressWrap { width: 100%; height: 8px; background: #333; border-radius: 4px; margin-top: 8px; overflow: hidden; display: none; }
+#progressBar { height: 100%; background: #7fdbca; width: 0%; transition: width 0.3s; }
+/* Custom scrubber for live playback */
+#scrubber { display: none; margin-top: 14px; }
+#scrubberTrack { width: 100%; height: 32px; background: #16213e; border-radius: 6px; position: relative; cursor: pointer; }
+#scrubberFill { height: 100%; background: #0f3460; border-radius: 6px; position: absolute; left: 0; top: 0; pointer-events: none; }
+#scrubberBuffered { height: 100%; background: #1a2a4e; border-radius: 6px; position: absolute; left: 0; top: 0; pointer-events: none; }
+#scrubberTime { font-size: 14px; color: #7fdbca; margin-top: 6px; text-align: center; }
+/* Final replay player */
+#replayWrap { margin-top: 16px; display: none; }
+#replayWrap audio { width: 100%; margin-top: 6px; }
+#replayLabel { font-size: 13px; color: #888; }
+</style>
+</head>
+<body>
+<h1>Fish TTS</h1>
+<textarea id="text" placeholder="Paste text here..."></textarea>
+<button class="btn" id="genBtn" onclick="generate()">Generate</button>
+<button class="btn" id="pauseBtn" onclick="togglePause()">Pause</button>
+<div id="status"></div>
+<div id="progressWrap"><div id="progressBar"></div></div>
+<div id="scrubber">
+  <div id="scrubberTrack">
+    <div id="scrubberBuffered"></div>
+    <div id="scrubberFill"></div>
+  </div>
+  <div id="scrubberTime">0:00 / 0:00</div>
+</div>
+<div id="replayWrap">
+  <div id="replayLabel"></div>
+  <audio id="replay" controls preload="auto"></audio>
+</div>
+
+<script>
+let audioCtx = null;
+let fetchedChunks = 0;
+let scheduledChunks = 0;
+let nextStartTime = 0;    // end of last scheduled chunk (= total audio duration so far)
+let playbackOrigin = 0;   // audioCtx.currentTime when first chunk started playing
+let pollTimer = null;
+let rafId = null;
+let isPaused = false;
+let currentJobId = null;
+const BUFFER_CHUNKS = 10;
+let pendingBuffers = [];
+let playbackStarted = false;
+let genDone = false;
+
+function fmt(sec) {
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function setStatus(msg) { document.getElementById('status').textContent = msg; }
+
+function setProgress(frac) {
+    const el = document.getElementById('progressWrap');
+    el.style.display = frac >= 0 ? 'block' : 'none';
+    document.getElementById('progressBar').style.width = (frac * 100) + '%';
+}
+
+function togglePause() {
+    if (!audioCtx) return;
+    if (isPaused) {
+        audioCtx.resume();
+        isPaused = false;
+        document.getElementById('pauseBtn').textContent = 'Pause';
+    } else {
+        audioCtx.suspend();
+        isPaused = true;
+        document.getElementById('pauseBtn').textContent = 'Resume';
+    }
+}
+
+// --- Custom scrubber driven by audioCtx.currentTime ---
+function startScrubberLoop() {
+    const track = document.getElementById('scrubberTrack');
+    const fill = document.getElementById('scrubberFill');
+    const buffered = document.getElementById('scrubberBuffered');
+    const timeEl = document.getElementById('scrubberTime');
+    document.getElementById('scrubber').style.display = 'block';
+
+    function tick() {
+        if (!audioCtx) return;
+        const totalDur = nextStartTime - playbackOrigin;
+        const elapsed = audioCtx.currentTime - playbackOrigin;
+        const cur = Math.max(0, Math.min(elapsed, totalDur));
+
+        fill.style.width = (totalDur > 0 ? (cur / totalDur) * 100 : 0) + '%';
+
+        // Show buffered region vs total expected (if we know total chunks)
+        // For now buffered = 100% of what's scheduled
+        buffered.style.width = '100%';
+
+        timeEl.textContent = fmt(cur) + ' / ' + fmt(totalDur);
+        rafId = requestAnimationFrame(tick);
+    }
+    if (rafId) cancelAnimationFrame(rafId);
+    tick();
+}
+
+function stopScrubberLoop() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+}
+
+// --- Web Audio scheduling ---
+function scheduleBuffer(audioBuf, index) {
+    const src = audioCtx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(audioCtx.destination);
+    if (index > 0) nextStartTime += 0.1; // 100ms silence gap
+    const startAt = Math.max(audioCtx.currentTime + 0.02, nextStartTime);
+    if (scheduledChunks === 0) playbackOrigin = startAt;
+    src.start(startAt);
+    nextStartTime = startAt + audioBuf.duration;
+    scheduledChunks++;
+}
+
+function flushPending() {
+    for (const {buf, index} of pendingBuffers) {
+        scheduleBuffer(buf, index);
+    }
+    pendingBuffers = [];
+    playbackStarted = true;
+    startScrubberLoop();
+}
+
+async function fetchAndScheduleChunk(jobId, index) {
+    const resp = await fetch('/chunk/' + jobId + '/' + index);
+    if (!resp.ok) return false;
+    const arrayBuf = await resp.arrayBuffer();
+    const audioBuf = await audioCtx.decodeAudioData(arrayBuf);
+
+    if (!playbackStarted) {
+        pendingBuffers.push({buf: audioBuf, index: index});
+        setStatus('Buffering: ' + pendingBuffers.length + '/' + BUFFER_CHUNKS + ' chunks...');
+        if (pendingBuffers.length >= BUFFER_CHUNKS) {
+            flushPending();
+        }
+    } else {
+        scheduleBuffer(audioBuf, index);
+    }
+
+    fetchedChunks++;
+    return true;
+}
+
+function showFinalPlayer(jobId, totalChunks, elapsed) {
+    document.getElementById('replayWrap').style.display = 'block';
+    document.getElementById('replay').src = '/audio/' + jobId;
+    document.getElementById('replayLabel').textContent =
+        'Complete: ' + totalChunks + ' chunks in ' + elapsed + 's';
+}
+
+function startPolling(jobId) {
+    if (pollTimer) clearInterval(pollTimer);
+
+    pollTimer = setInterval(async () => {
+        try {
+            const r = await fetch('/status/' + jobId);
+            if (!r.ok) {
+                clearInterval(pollTimer);
+                pollTimer = null;
+                localStorage.removeItem('tts_job');
+                setStatus('');
+                setProgress(-1);
+                stopScrubberLoop();
+                document.getElementById('scrubber').style.display = 'none';
+                document.getElementById('genBtn').disabled = false;
+                return;
+            }
+            const d = await r.json();
+
+            const total = d.total || '?';
+            const chunks = d.chunks_done;
+
+            // Fetch and schedule new chunks
+            if (audioCtx) {
+                while (fetchedChunks < chunks) {
+                    const ok = await fetchAndScheduleChunk(jobId, fetchedChunks);
+                    if (!ok) break;
+                }
+            }
+
+            if (!d.done) {
+                if (playbackStarted) {
+                    setStatus('Generating... ' + chunks + '/' + total + ' chunks');
+                } else if (!audioCtx) {
+                    setStatus('Generating... ' + chunks + '/' + total + ' chunks (no audio — tap Generate to listen)');
+                }
+                setProgress(d.total ? chunks / d.total : 0);
+            } else {
+                if (audioCtx) {
+                    while (fetchedChunks < chunks) {
+                        const ok = await fetchAndScheduleChunk(jobId, fetchedChunks);
+                        if (!ok) break;
+                    }
+                    if (!playbackStarted && pendingBuffers.length > 0) {
+                        flushPending();
+                    }
+                }
+                genDone = true;
+                setStatus('Done! ' + d.total + ' chunks in ' + d.elapsed_s.toFixed(1) + 's');
+                setProgress(1);
+                showFinalPlayer(jobId, d.total, d.elapsed_s.toFixed(1));
+                document.getElementById('genBtn').disabled = false;
+                document.getElementById('pauseBtn').style.display = 'none';
+                clearInterval(pollTimer);
+                pollTimer = null;
+                localStorage.removeItem('tts_job');
+            }
+        } catch (e) { /* network hiccup, keep polling */ }
+    }, 1500);
+}
+
+async function generate() {
+    const text = document.getElementById('text').value.trim();
+    if (!text) return;
+
+    const btn = document.getElementById('genBtn');
+    btn.disabled = true;
+    setStatus('Starting...');
+    setProgress(0);
+    document.getElementById('replayWrap').style.display = 'none';
+    document.getElementById('replay').src = '';
+    document.getElementById('scrubber').style.display = 'none';
+    document.getElementById('pauseBtn').style.display = 'block';
+    document.getElementById('pauseBtn').textContent = 'Pause';
+    isPaused = false;
+    playbackStarted = false;
+    pendingBuffers = [];
+    genDone = false;
+    stopScrubberLoop();
+
+    if (audioCtx) { try { await audioCtx.close(); } catch(e){} }
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 44100});
+    nextStartTime = 0;
+    playbackOrigin = 0;
+    fetchedChunks = 0;
+    scheduledChunks = 0;
+
+    try {
+        const resp = await fetch('/generate', { method: 'POST', body: text });
+        if (resp.status === 409) {
+            setStatus('Another generation in progress.');
+            btn.disabled = false;
+            document.getElementById('pauseBtn').style.display = 'none';
+            return;
+        }
+        const data = await resp.json();
+        currentJobId = data.job_id;
+        localStorage.setItem('tts_job', data.job_id);
+        startPolling(data.job_id);
+    } catch (err) {
+        setStatus('Error: ' + err.message);
+        btn.disabled = false;
+    }
+}
+
+// Reconnect on page reload — no Web Audio (no gesture), just track progress
+(function() {
+    const saved = localStorage.getItem('tts_job');
+    if (saved) {
+        currentJobId = saved;
+        setStatus('Reconnecting to job ' + saved + '...');
+        document.getElementById('genBtn').disabled = true;
+        startPolling(saved);
+    }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class TTSHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/":
+            self._serve_html()
+        elif self.path.startswith("/status/"):
+            job_id = self.path.split("/status/")[1]
+            self._serve_status(job_id)
+        elif self.path.startswith("/audio/"):
+            job_id = self.path.split("/audio/")[1].split("?")[0]
+            self._serve_audio(job_id)
+        elif self.path.startswith("/chunk/"):
+            # /chunk/{job_id}/{index}
+            parts = self.path.split("/chunk/")[1].split("/")
+            if len(parts) == 2:
+                self._serve_chunk(parts[0], int(parts[1]))
+            else:
+                self.send_error(404)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/generate":
+            self._handle_generate()
+        else:
+            self.send_error(404)
+
+    def _serve_html(self):
+        body = HTML_PAGE.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_generate(self):
+        length = int(self.headers.get("Content-Length", 0))
+        text = self.rfile.read(length).decode("utf-8").strip()
+        if not text:
+            self._json_response(400, {"error": "empty text"})
+            return
+
+        if not _gen_lock.acquire(blocking=False):
+            self._json_response(409, {"error": "generation in progress"})
+            return
+
+        job_id = uuid.uuid4().hex[:8]
+        tmp_dir = Path(f"/tmp/tts_{job_id}")
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            BINARY,
+            "--mode", "generate",
+            "--dump-chunks",
+            "--text", text,
+            "--output", str(tmp_dir / "output.wav"),
+        ]
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            cwd=WORK_DIR,
+        )
+
+        _jobs[job_id] = {
+            "proc": proc,
+            "tmp_dir": tmp_dir,
+            "started": time.time(),
+            "total_chunks": None,
+            "done": False,
+            "returncode": None,
+        }
+
+        def _monitor():
+            for line in proc.stdout:
+                line_str = line.decode("utf-8", errors="replace")
+                print(f"[{job_id}] {line_str}", end="")
+                if "Chunked text:" in line_str:
+                    try:
+                        n = int(line_str.split("Chunked text:")[1].split("chunks")[0].strip())
+                        _jobs[job_id]["total_chunks"] = n
+                    except (ValueError, IndexError):
+                        pass
+            proc.wait()
+            _jobs[job_id]["done"] = True
+            _jobs[job_id]["returncode"] = proc.returncode
+            _gen_lock.release()
+            print(f"[{job_id}] Process exited with code {proc.returncode}")
+
+        threading.Thread(target=_monitor, daemon=True).start()
+        self._json_response(202, {"job_id": job_id})
+
+    def _serve_status(self, job_id):
+        if job_id not in _jobs:
+            self._json_response(404, {"error": "unknown job"})
+            return
+
+        job = _jobs[job_id]
+        chunks_done = len(list(job["tmp_dir"].glob("chunk_*.wav")))
+
+        self._json_response(200, {
+            "job_id": job_id,
+            "chunks_done": chunks_done,
+            "total": job["total_chunks"],
+            "done": job["done"],
+            "returncode": job["returncode"],
+            "elapsed_s": round(time.time() - job["started"], 1),
+        })
+
+    def _serve_chunk(self, job_id, index):
+        if job_id not in _jobs:
+            self.send_error(404, "Unknown job")
+            return
+
+        chunk_path = _jobs[job_id]["tmp_dir"] / f"chunk_{index:02d}.wav"
+        if not chunk_path.exists():
+            self.send_error(404, "Chunk not ready")
+            return
+
+        data = chunk_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _serve_audio(self, job_id):
+        if job_id not in _jobs:
+            self.send_error(404, "Unknown job")
+            return
+
+        wav = _build_concat_wav(_jobs[job_id]["tmp_dir"])
+        if not wav:
+            self.send_error(404, "No audio yet")
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(wav)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(wav)
+
+    def _json_response(self, code: int, data: dict):
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def main():
+    if not Path(BINARY).exists():
+        print(f"ERROR: Binary not found at {BINARY}")
+        print("Run: cd verify-weights && cargo build --release")
+        return
+
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), TTSHandler)
+    print(f"Fish TTS server on http://0.0.0.0:{PORT}")
+    print(f"Binary: {BINARY}")
+    print()
+    print("Expose with:")
+    print(f"  cloudflared tunnel --url http://localhost:{PORT}")
+    print()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down.")
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
