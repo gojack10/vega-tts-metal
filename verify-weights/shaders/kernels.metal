@@ -345,12 +345,11 @@ kernel void scaled_dot_product_attention(
     device const float *v_head = v_cache + (uint64_t)kv_h * max_seq_len * head_dim;
     device float *out_head = output + (uint64_t)head * head_dim;
 
-    // Shared memory for scores (max 1024 seq positions per batch) and reductions
-    // We process scores in chunks if seq_len > score buffer size
-    // For typical use (seq_len <= 512), we can store all scores at once.
-    // Use 256 floats for reduction scratch and the rest for scores.
+    // Shared memory for scores and reductions.
+    // Max seq_len in practice: ~1024 (270 ref prefix + text + max decode tokens).
+    // Metal threadgroup memory limit: 32KB. This uses 256*4 + 2048*4 = 9KB.
     threadgroup float shared_reduce[256]; // for parallel reductions
-    threadgroup float shared_scores[512]; // score storage (handles seq_len up to 512)
+    threadgroup float shared_scores[2048]; // score storage (handles seq_len up to 2048)
 
     // ---- Pass 1: Compute all dot-product scores and find global max ----
     // Each thread computes scores for a subset of key positions.
