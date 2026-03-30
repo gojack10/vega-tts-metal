@@ -7137,6 +7137,15 @@ impl GpuFastKvCache {
         GpuFastKvCache { k_buf, v_buf }
     }
 
+    /// Reset KV cache to zeros (reuse allocation instead of re-allocating)
+    fn reset(&mut self) {
+        let size_bytes = FAST_N_LOCAL_HEADS * NUM_CODEBOOKS * FAST_HEAD_DIM * std::mem::size_of::<f32>();
+        unsafe {
+            std::ptr::write_bytes(self.k_buf.contents() as *mut u8, 0, size_bytes);
+            std::ptr::write_bytes(self.v_buf.contents() as *mut u8, 0, size_bytes);
+        }
+    }
+
     /// Store K/V vectors at the given position directly into GPU buffers.
     fn update(&mut self, pos: usize, k_new: &[f32], v_new: &[f32]) {
         let k_ptr = self.k_buf.contents() as *mut f32;
@@ -9304,8 +9313,12 @@ fn run_generate(config: &GenerateConfig) {
         }
     }
 
-    // Compute freqs_cis with global max_seq_len (large enough for any chunk)
-    let max_text_len = 50;
+    // Compute max text tokens per chunk (dynamic based on actual chunks)
+    let max_text_len = chunks.iter()
+        .map(|c| tokenizer.encode(c).len())
+        .max()
+        .unwrap_or(50)
+        .max(50); // floor at 50
     let global_max_seq = ref_prefix_len + max_text_len + config.max_tokens + 10;
     let freqs_cis = precompute_freqs_cis(global_max_seq, HEAD_DIM, ROPE_BASE);
 
@@ -9356,53 +9369,13 @@ fn run_generate(config: &GenerateConfig) {
     println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
 
     // ========== STEP 4B: GENERATE EACH CHUNK (pipelined: DAC on CPU thread overlaps next chunk's GPU decode) ==========
-    // Pending DAC thread from previous chunk (if any).
-    // Contains: (chunk_idx, join_handle producing (audio_samples, dac_ms))
-    let mut pending_dac: Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = None;
-
-    /// Collect the result from a pending DAC background thread, appending audio to all_audio.
-    /// Applies a crossfade between chunks to smooth transitions.
-    /// Returns (raw_chunk_audio, dac_ms) if a pending result was collected, for dump-chunks support.
-    fn collect_pending_dac(
-        pending: &mut Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)>,
-        all_audio: &mut Vec<f32>,
-        _silence_gap_samples: usize,
-    ) -> Option<(Vec<f32>, f64)> {
-        if let Some((prev_chunk_idx, handle)) = pending.take() {
-            let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
-            println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
-                prev_chunk_idx + 1, dac_ms, chunk_audio.len(),
-                chunk_audio.len() as f64 / 44100.0);
-            if prev_chunk_idx > 0 && !all_audio.is_empty() {
-                // 100ms silence gap between chunks
-                let silence_samples = (0.1 * 44100.0) as usize; // 4410 samples
-                all_audio.extend(std::iter::repeat(0.0f32).take(silence_samples));
-            }
-            all_audio.extend(&chunk_audio);
-            Some((chunk_audio, dac_ms))
-        } else {
-            None
-        }
-    }
+    // All DAC handles collected at the end to avoid blocking between chunks.
+    let mut dac_handles: Vec<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = Vec::new();
 
     for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
         println!("\n========== Chunk {}/{}: \"{}\" ==========", chunk_idx + 1, chunks.len(), chunk_text);
 
-        // Collect previous chunk's DAC BEFORE retry loop (only once)
-        let prev_dac_result = collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
-        // --dump-chunks: write previous chunk's WAV and fill in DAC stats
-        if config.dump_chunks {
-            if let Some((prev_audio, prev_dac_ms)) = &prev_dac_result {
-                if let Some(prev_stats) = chunk_stats_list.last_mut() {
-                    prev_stats.dac_ms = *prev_dac_ms;
-                    prev_stats.audio_samples = prev_audio.len();
-                    prev_stats.audio_duration_s = prev_audio.len() as f64 / 44100.0;
-                }
-                let chunk_wav_path = dump_dir.join(format!("chunk_{:02}.wav", chunk_stats_list.last().map(|s| s.chunk_idx).unwrap_or(0)));
-                write_wav(&chunk_wav_path, prev_audio, 44100);
-                println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
-            }
-        }
+        // DAC collection deferred to end — no blocking between chunks
 
         // Encode text tokens for this chunk (only once, outside retry loop)
         let text_tokens = tokenizer.encode(chunk_text);
@@ -9495,6 +9468,14 @@ fn run_generate(config: &GenerateConfig) {
             const MIN_TOKENS: usize = 10;
             let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
+            // Pre-allocate fast KV caches (reuse across steps instead of re-allocating)
+            let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
+
+            // Pre-compute fast freq slices (same every step)
+            let fast_freq_slices: Vec<Vec<f32>> = (0..NUM_CODEBOOKS)
+                .map(|cb| fast_freqs_cis.slice(s![cb..cb + 1, .., ..]).iter().cloned().collect())
+                .collect();
+
             let gen_start = Instant::now();
             let mut reached_end = false;
             for step in 0..effective_max {
@@ -9547,16 +9528,12 @@ fn run_generate(config: &GenerateConfig) {
                 };
 
                 let mut codebook_indices: Vec<i64> = Vec::new();
-                let mut fast_kv_caches: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
+                // Reset pre-allocated fast KV caches (memset, no alloc)
+                for cache in fast_kv_caches.iter_mut() { cache.reset(); }
 
                 // Codebook 0: run 4 fast layers (no output projection needed)
-                let freq_slice_0: Vec<f32> = fast_freqs_cis
-                    .slice(s![0..1, .., ..])
-                    .iter()
-                    .cloned()
-                    .collect();
                 let _fast_h = run_fast_decode_all_layers_gpu(
-                    &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
+                    &gpu, &last_hidden, &fast_gpu_layers, &fast_freq_slices[0],
                     &mut fast_kv_caches, 0, &fast_scratch, step,
                     None, None,
                 );
@@ -9567,14 +9544,9 @@ fn run_generate(config: &GenerateConfig) {
                 for codebook_idx in 1..NUM_CODEBOOKS {
                     let prev_token = *codebook_indices.last().unwrap() as usize;
                     let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
-                    let freq_slice: Vec<f32> = fast_freqs_cis
-                        .slice(s![codebook_idx..codebook_idx + 1, .., ..])
-                        .iter()
-                        .cloned()
-                        .collect();
                     // Batched: 4 fast layers + rms_norm + output projection in ONE command buffer
                     let fast_logits = run_fast_decode_all_layers_gpu(
-                        &gpu, &emb, &fast_gpu_layers, &freq_slice,
+                        &gpu, &emb, &fast_gpu_layers, &fast_freq_slices[codebook_idx],
                         &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
                         Some(&fast_norm_w_buf), Some(&fast_output_buf),
                     );
@@ -9701,25 +9673,37 @@ fn run_generate(config: &GenerateConfig) {
                 let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
                 (audio, dac_ms)
             });
-            pending_dac = Some((chunk_idx, handle));
+            dac_handles.push((chunk_idx, handle));
         }
     }
 
-    // Collect final pending DAC result
-    let final_dac_result = collect_pending_dac(&mut pending_dac, &mut all_audio, silence_gap_samples);
-
-    // --dump-chunks: write final chunk WAV and fill in DAC stats
-    if config.dump_chunks {
-        if let Some((final_audio, final_dac_ms)) = final_dac_result {
-            if let Some(last_stats) = chunk_stats_list.last_mut() {
-                last_stats.dac_ms = final_dac_ms;
-                last_stats.audio_samples = final_audio.len();
-                last_stats.audio_duration_s = final_audio.len() as f64 / 44100.0;
+    // Collect ALL DAC results in order (they've been running concurrently with decode)
+    println!("\n  Collecting all DAC results...");
+    for (chunk_idx, handle) in dac_handles {
+        let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
+        println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
+            chunk_idx + 1, dac_ms, chunk_audio.len(),
+            chunk_audio.len() as f64 / 44100.0);
+        if chunk_idx > 0 && !all_audio.is_empty() {
+            let silence_samples = (0.1 * 44100.0) as usize;
+            all_audio.extend(std::iter::repeat(0.0f32).take(silence_samples));
+        }
+        // --dump-chunks: fill in DAC stats and write chunk WAV
+        if config.dump_chunks {
+            if let Some(stats) = chunk_stats_list.iter_mut().find(|s| s.chunk_idx == chunk_idx) {
+                stats.dac_ms = dac_ms;
+                stats.audio_samples = chunk_audio.len();
+                stats.audio_duration_s = chunk_audio.len() as f64 / 44100.0;
             }
-            let chunk_wav_path = dump_dir.join(format!("chunk_{:02}.wav", chunk_stats_list.last().map(|s| s.chunk_idx).unwrap_or(0)));
-            write_wav(&chunk_wav_path, &final_audio, 44100);
+            let chunk_wav_path = dump_dir.join(format!("chunk_{:02}.wav", chunk_idx));
+            write_wav(&chunk_wav_path, &chunk_audio, 44100);
             println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
         }
+        all_audio.extend(&chunk_audio);
+    }
+
+    // dump-chunks: no separate final DAC collection needed (all collected above)
+    if config.dump_chunks {
 
         // Write chunks.jsonl manifest
         let jsonl_path = dump_dir.join("chunks.jsonl");
