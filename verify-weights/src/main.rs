@@ -8440,6 +8440,215 @@ struct GenerateConfig {
 
 /// Split text into sentence chunks for independent generation.
 /// Splits at: sentence-ending punctuation (.!?) and paragraph breaks (\n).
+fn strip_inline_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Bold ** or __
+        if i + 1 < chars.len() && ((chars[i] == '*' && chars[i+1] == '*') || (chars[i] == '_' && chars[i+1] == '_')) {
+            i += 2;
+            continue;
+        }
+        // Italic * (single, between alphanumeric)
+        if chars[i] == '*'
+            && (i + 1 < chars.len() && chars[i+1].is_alphanumeric()
+                || (i > 0 && chars[i-1].is_alphanumeric()))
+        {
+            i += 1;
+            continue;
+        }
+        // Underscore between alphanumerics (code identifiers) → space
+        if chars[i] == '_' && i > 0 && i + 1 < chars.len()
+            && chars[i-1].is_alphanumeric() && chars[i+1].is_alphanumeric()
+        {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        // Standalone _ used as markdown italic
+        if chars[i] == '_'
+            && (i + 1 < chars.len() && chars[i+1].is_alphanumeric()
+                || (i > 0 && chars[i-1].is_alphanumeric()))
+        {
+            i += 1;
+            continue;
+        }
+        // Backtick code spans
+        if chars[i] == '`' {
+            i += 1;
+            continue;
+        }
+        // Markdown link [text](url) — keep text, drop url
+        if chars[i] == '[' {
+            if let Some(close_bracket) = chars[i..].iter().position(|&c| c == ']') {
+                let abs_close = i + close_bracket;
+                if abs_close + 1 < chars.len() && chars[abs_close + 1] == '(' {
+                    let link_text: String = chars[i+1..abs_close].iter().collect();
+                    out.push_str(&link_text);
+                    if let Some(close_paren) = chars[abs_close+1..].iter().position(|&c| c == ')') {
+                        i = abs_close + 1 + close_paren + 1;
+                    } else {
+                        i = abs_close + 2;
+                    }
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Pipe characters (tables) → space
+        if chars[i] == '|' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn expand_code_for_speech(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // File extension pattern: dot + 1-4 lowercase letters at word boundary
+        // e.g. .js .py .rs .txt .md .json .wav .html .css .ts .tsx .ogg .mp3
+        if chars[i] == '.' && i + 1 < chars.len() && chars[i+1].is_ascii_lowercase() {
+            let ext_start = i + 1;
+            let mut ext_end = ext_start;
+            while ext_end < chars.len() && chars[ext_end].is_ascii_lowercase() && ext_end - ext_start < 5 {
+                ext_end += 1;
+            }
+            let ext_len = ext_end - ext_start;
+            // Must be at word boundary after extension (space, punct, end)
+            let at_boundary = ext_end >= chars.len()
+                || !chars[ext_end].is_alphanumeric();
+            // Must follow an alphanumeric (part of filename) or be start of line
+            let after_alnum = i > 0 && chars[i-1].is_alphanumeric();
+            if ext_len >= 1 && ext_len <= 4 && at_boundary && after_alnum {
+                let ext: String = chars[ext_start..ext_end].iter().collect();
+                out.push_str(" dot ");
+                out.push_str(&ext.to_uppercase());
+                i = ext_end;
+                continue;
+            }
+        }
+
+        // Forward slash between alphanumerics (file paths) → " slash "
+        if chars[i] == '/' && i > 0 && i + 1 < chars.len()
+            && chars[i-1].is_alphanumeric() && chars[i+1].is_alphanumeric()
+        {
+            out.push_str(" slash ");
+            i += 1;
+            continue;
+        }
+
+        // Hyphen between alphanumerics (code identifiers like sift-agent) → space
+        if chars[i] == '-' && i > 0 && i + 1 < chars.len()
+            && chars[i-1].is_alphanumeric() && chars[i+1].is_alphanumeric()
+        {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn sanitize_for_speech(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+
+    // Process line by line
+    for line in text.lines() {
+        let trimmed = line.trim();
+
+        // Skip horizontal rules (---, ***, ___)
+        if (trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.matches('-').count() >= 3)
+            || (trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.matches('*').count() >= 3)
+            || (trimmed.chars().all(|c| c == '_' || c == ' ') && trimmed.matches('_').count() >= 3)
+        {
+            continue;
+        }
+
+        // Skip code fence lines (``` or ~~~)
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            continue;
+        }
+
+        // Strip heading markers and add comma for speech pause
+        let processed = if trimmed.starts_with('#') {
+            let content = trimmed.trim_start_matches('#').trim();
+            if content.is_empty() {
+                continue;
+            }
+            // Strip inline markdown from heading content too
+            let clean_heading = strip_inline_markdown(content);
+            if clean_heading.ends_with('.') || clean_heading.ends_with('!') || clean_heading.ends_with('?') || clean_heading.ends_with(',') {
+                clean_heading
+            } else {
+                format!("{},", clean_heading)
+            }
+        } else {
+            trimmed.to_string()
+        };
+
+        if processed.is_empty() {
+            result.push('\n');
+            continue;
+        }
+
+        // Strip markdown inline formatting
+        let out = strip_inline_markdown(&processed);
+
+        // Expand file paths and code identifiers for speech
+        let spoken = expand_code_for_speech(&out);
+
+        // Final pass: remove non-speech characters.
+        // Keep: letters, digits, basic punctuation (.,:;!?'"()-), whitespace, em/en dash
+        let cleaned: String = spoken.chars().filter(|&c| {
+            c.is_alphanumeric()
+                || c.is_whitespace()
+                || ".,:;!?'\"()-&".contains(c)
+                || c == '\u{2014}' // em dash
+                || c == '\u{2013}' // en dash
+                || c == '\u{2018}' || c == '\u{2019}' // smart single quotes
+                || c == '\u{201C}' || c == '\u{201D}' // smart double quotes
+        }).collect();
+
+        // Collapse multiple spaces
+        let mut final_line = String::with_capacity(cleaned.len());
+        let mut prev_space = false;
+        for c in cleaned.chars() {
+            if c == ' ' {
+                if !prev_space {
+                    final_line.push(c);
+                }
+                prev_space = true;
+            } else {
+                final_line.push(c);
+                prev_space = false;
+            }
+        }
+
+        let final_trimmed = final_line.trim();
+        if !final_trimmed.is_empty() {
+            result.push_str(final_trimmed);
+            result.push('\n');
+        } else {
+            result.push('\n');
+        }
+    }
+
+    result
+}
+
 fn chunk_text(text: &str) -> Vec<String> {
     let mut sentences: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -9133,8 +9342,10 @@ fn run_generate(config: &GenerateConfig) {
     let ref_t_len = ref_shape[1];
     let ref_codes_raw: Vec<i64> = ref_codes_nd.into_raw_vec();
 
-    let chunks = chunk_text(&config.text);
-    println!("\nChunked text: {} chunks from {} chars", chunks.len(), config.text.len());
+    let sanitized_text = sanitize_for_speech(&config.text);
+    println!("\nSanitized text ({} chars -> {} chars):\n{}", config.text.len(), sanitized_text.len(), sanitized_text);
+    let chunks = chunk_text(&sanitized_text);
+    println!("Chunked text: {} chunks", chunks.len());
     for (i, c) in chunks.iter().enumerate() {
         println!("  [{}]: \"{}\"", i, c);
     }
@@ -9847,9 +10058,11 @@ fn run_stream(config: &GenerateConfig) {
     let ref_t_len = ref_shape[1];
     let ref_codes_raw: Vec<i64> = ref_codes_nd.into_raw_vec();
 
-    // ========== STEP 2.5: CHUNK TEXT ==========
-    let chunks = chunk_text(&config.text);
-    println!("\nText chunked into {} sentence(s):", chunks.len());
+    // ========== STEP 2.5: SANITIZE + CHUNK TEXT ==========
+    let sanitized_text = sanitize_for_speech(&config.text);
+    println!("\nSanitized text ({} chars -> {} chars):\n{}", config.text.len(), sanitized_text.len(), sanitized_text);
+    let chunks = chunk_text(&sanitized_text);
+    println!("Text chunked into {} sentence(s):", chunks.len());
     for (i, c) in chunks.iter().enumerate() {
         println!("  [{}]: \"{}\"", i, c);
     }
