@@ -10276,50 +10276,7 @@ fn run_stream(config: &GenerateConfig) {
     let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
     println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
 
-    // Prefill prosody prefix into KV cache (influences all chunks via attention, never spoken)
-    let prosody_token_count;
-    if !config.prosody_prefix.is_empty() {
-        let prosody_tokens = tokenizer.encode(&config.prosody_prefix);
-        prosody_token_count = prosody_tokens.len();
-        println!("  Prosody prefix: \"{}\" ({} tokens, baked into KV snapshot)", config.prosody_prefix, prosody_token_count);
-
-        let mut x_prosody = Array2::<f32>::zeros((prosody_token_count, DIM));
-        for (t, &token_id) in prosody_tokens.iter().enumerate() {
-            for d in 0..DIM {
-                x_prosody[[t, d]] = embeddings[[token_id as usize, d]];
-            }
-        }
-
-        let prosody_freqs: Vec<f32> = freqs_cis
-            .slice(s![ref_prefix_len..ref_prefix_len + prosody_token_count, .., ..])
-            .iter()
-            .cloned()
-            .collect();
-        let prosody_freqs_gpu = gpu.upload_f32(&prosody_freqs);
-
-        let prosody_flat = x_prosody.as_slice().unwrap();
-        let mut xp_gpu_a = gpu.upload_f32(prosody_flat);
-        let mut xp_gpu_b = gpu.alloc_buffer((prosody_token_count * DIM * 4) as u64);
-
-        for layer_idx in 0..N_LAYERS {
-            prefill_slow_layer_gpu_with_cache_metal(
-                &gpu,
-                &xp_gpu_a,
-                &xp_gpu_b,
-                &gpu_layers[layer_idx],
-                &prefill_scratch,
-                &mut slow_kv_caches[layer_idx],
-                &prosody_freqs_gpu,
-                prosody_token_count as u32,
-                layer_idx,
-            );
-            std::mem::swap(&mut xp_gpu_a, &mut xp_gpu_b);
-        }
-    } else {
-        prosody_token_count = 0;
-    }
-
-    let effective_prefix_len = ref_prefix_len + prosody_token_count;
+    let effective_prefix_len = ref_prefix_len;
 
     let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
     println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, effective_prefix_len);
