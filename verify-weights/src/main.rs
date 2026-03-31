@@ -8436,6 +8436,7 @@ struct GenerateConfig {
     top_p: f32,
     seed: u64,
     dump_chunks: bool,
+    prosody_prefix: String,
 }
 
 /// Split text into sentence chunks for independent generation.
@@ -9479,7 +9480,12 @@ fn run_generate(config: &GenerateConfig) {
     println!("\nStep 4A: Building reference prefix...");
 
     // Reference prefix: [interleave] [speaker:0] [ref_text] [ref_audio_codes] [im_end] [speaker:0]
-    let ref_text_tokens = tokenizer.encode("After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.");
+    let ref_text_str = if config.prosody_prefix.is_empty() {
+        "After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
+    } else {
+        format!("{} After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
+    };
+    let ref_text_tokens = tokenizer.encode(&ref_text_str);
     let mut ref_prefix_row0: Vec<i64> = Vec::new();
     ref_prefix_row0.push(tokenizer.interleave_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
@@ -9581,7 +9587,8 @@ fn run_generate(config: &GenerateConfig) {
 
     // Snapshot KV caches (reference prefix is now stored in all 28 layers)
     let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
-    println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
+    let effective_prefix_len = ref_prefix_len;
+    println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, effective_prefix_len);
 
     // ========== STEP 4B: GENERATE EACH CHUNK (pipelined: DAC on CPU thread overlaps next chunk's GPU decode) ==========
     // All DAC handles collected at the end to avoid blocking between chunks.
@@ -9625,9 +9632,9 @@ fn run_generate(config: &GenerateConfig) {
                 }
             }
 
-            // Slice freqs_cis for text token positions [ref_prefix_len .. ref_prefix_len + text_len]
+            // Slice freqs_cis for text token positions [effective_prefix_len .. effective_prefix_len + text_len]
             let text_freqs: Vec<f32> = freqs_cis
-                .slice(s![ref_prefix_len..ref_prefix_len + text_len, .., ..])
+                .slice(s![effective_prefix_len..effective_prefix_len + text_len, .., ..])
                 .iter()
                 .cloned()
                 .collect();
@@ -9663,7 +9670,7 @@ fn run_generate(config: &GenerateConfig) {
             println!("  Restore + text prefill (GPU): {:.0}ms ({} text tokens)", restore_and_prefill_ms, text_len);
 
             // Initial logits from last hidden state of x_text
-            let prompt_len = ref_prefix_len + text_len;
+            let prompt_len = effective_prefix_len + text_len;
             let mut last_hidden: Vec<f32> = x_text.row(text_len - 1).to_vec();
             let hidden_buf = gpu.upload_f32(&last_hidden);
             let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
@@ -10176,7 +10183,12 @@ fn run_stream(config: &GenerateConfig) {
     println!("\nStep 4A: Building reference prefix...");
 
     // Reference prefix: [interleave] [speaker:0] [ref_text] [ref_audio_codes] [im_end] [speaker:0]
-    let ref_text_tokens = tokenizer.encode("After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.");
+    let ref_text_str = if config.prosody_prefix.is_empty() {
+        "After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
+    } else {
+        format!("{} After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
+    };
+    let ref_text_tokens = tokenizer.encode(&ref_text_str);
     let mut ref_prefix_row0: Vec<i64> = Vec::new();
     ref_prefix_row0.push(tokenizer.interleave_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
@@ -10264,8 +10276,53 @@ fn run_stream(config: &GenerateConfig) {
     let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
     println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
 
+    // Prefill prosody prefix into KV cache (influences all chunks via attention, never spoken)
+    let prosody_token_count;
+    if !config.prosody_prefix.is_empty() {
+        let prosody_tokens = tokenizer.encode(&config.prosody_prefix);
+        prosody_token_count = prosody_tokens.len();
+        println!("  Prosody prefix: \"{}\" ({} tokens, baked into KV snapshot)", config.prosody_prefix, prosody_token_count);
+
+        let mut x_prosody = Array2::<f32>::zeros((prosody_token_count, DIM));
+        for (t, &token_id) in prosody_tokens.iter().enumerate() {
+            for d in 0..DIM {
+                x_prosody[[t, d]] = embeddings[[token_id as usize, d]];
+            }
+        }
+
+        let prosody_freqs: Vec<f32> = freqs_cis
+            .slice(s![ref_prefix_len..ref_prefix_len + prosody_token_count, .., ..])
+            .iter()
+            .cloned()
+            .collect();
+        let prosody_freqs_gpu = gpu.upload_f32(&prosody_freqs);
+
+        let prosody_flat = x_prosody.as_slice().unwrap();
+        let mut xp_gpu_a = gpu.upload_f32(prosody_flat);
+        let mut xp_gpu_b = gpu.alloc_buffer((prosody_token_count * DIM * 4) as u64);
+
+        for layer_idx in 0..N_LAYERS {
+            prefill_slow_layer_gpu_with_cache_metal(
+                &gpu,
+                &xp_gpu_a,
+                &xp_gpu_b,
+                &gpu_layers[layer_idx],
+                &prefill_scratch,
+                &mut slow_kv_caches[layer_idx],
+                &prosody_freqs_gpu,
+                prosody_token_count as u32,
+                layer_idx,
+            );
+            std::mem::swap(&mut xp_gpu_a, &mut xp_gpu_b);
+        }
+    } else {
+        prosody_token_count = 0;
+    }
+
+    let effective_prefix_len = ref_prefix_len + prosody_token_count;
+
     let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
-    println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
+    println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, effective_prefix_len);
 
     // ========== SETUP AUDIO PLAYBACK ==========
     println!("\nSetting up audio playback...");
@@ -10388,7 +10445,7 @@ fn run_stream(config: &GenerateConfig) {
         }
 
         let text_freqs: Vec<f32> = freqs_cis
-            .slice(s![ref_prefix_len..ref_prefix_len + text_len, .., ..])
+            .slice(s![effective_prefix_len..effective_prefix_len + text_len, .., ..])
             .iter()
             .cloned()
             .collect();
@@ -10422,7 +10479,7 @@ fn run_stream(config: &GenerateConfig) {
         println!("  Restore + text prefill (GPU): {:.0}ms ({} text tokens)", restore_and_prefill_ms, text_len);
 
         // Initial logits from last hidden state
-        let prompt_len = ref_prefix_len + text_len;
+        let prompt_len = effective_prefix_len + text_len;
         let mut last_hidden: Vec<f32> = x_text.row(text_len - 1).to_vec();
         let hidden_buf = gpu.upload_f32(&last_hidden);
         let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
@@ -11076,11 +11133,12 @@ fn main() {
     let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
     let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
     let mut max_tokens: usize = 5000;
-    let mut temperature: f32 = 0.6;
+    let mut temperature: f32 = 0.4;
     let mut top_k: usize = 0;  // unused, Python has no top-k
     let mut top_p: f32 = 0.7;
     let mut seed: u64 = 42;
     let mut dump_chunks: bool = false;
+    let mut prosody_prefix: String = "[steady, measured]".to_string();
 
     let mut i = 1;
     while i < args.len() {
@@ -11132,12 +11190,17 @@ fn main() {
             "--dump-chunks" => {
                 dump_chunks = true;
             }
+            "--prosody-prefix" => {
+                i += 1;
+                prosody_prefix = args[i].clone();
+            }
             _ => {
                 eprintln!("Unknown arg: {}", args[i]);
                 eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate|stream]");
                 eprintln!("       [--text TEXT] [--output FILE] [--reference-codes FILE]");
                 eprintln!("       [--checkpoint-dir DIR] [--max-tokens N] [--temperature F]");
                 eprintln!("       [--top-k N] [--top-p F] [--seed N] [--dump-chunks]");
+                eprintln!("       [--prosody-prefix TEXT]");
                 std::process::exit(1);
             }
         }
@@ -11168,6 +11231,7 @@ fn main() {
                 top_p,
                 seed,
                 dump_chunks,
+                prosody_prefix: prosody_prefix.clone(),
             };
             run_generate(&config);
         }
@@ -11184,6 +11248,7 @@ fn main() {
                 top_p,
                 seed,
                 dump_chunks,
+                prosody_prefix: prosody_prefix.clone(),
             };
             run_stream(&config);
         }
