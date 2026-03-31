@@ -7489,6 +7489,21 @@ fn run_slow_decode_all_layers_gpu(
     scratch: &SlowDecodeScratch,
     decode_step: usize,
 ) -> Vec<f32> {
+    run_slow_decode_all_layers_gpu_inner(gpu, x, gpu_layers, freqs_cis_at_pos, kv_caches, scratch, decode_step, None).0
+}
+
+/// Inner version that optionally captures draft output after `draft_after_layer` layers.
+/// Returns (full_output, Option<draft_output>).
+fn run_slow_decode_all_layers_gpu_inner(
+    gpu: &GpuContext,
+    x: &[f32],
+    gpu_layers: &[GpuLayerWeights],
+    freqs_cis_at_pos: &[f32],
+    kv_caches: &mut [GpuSlowKvCache],
+    scratch: &SlowDecodeScratch,
+    decode_step: usize,
+    draft_after_layer: Option<(usize, &metal::Buffer)>, // (last_layer_idx, draft_buf)
+) -> (Vec<f32>, Option<Vec<f32>>) {
     let qkv_out_size = N_HEAD * HEAD_DIM + 2 * N_LOCAL_HEADS * HEAD_DIM;
     let q_size = N_HEAD * HEAD_DIM;
     let kv_size = N_LOCAL_HEADS * HEAD_DIM;
@@ -7635,6 +7650,18 @@ fn run_slow_decode_all_layers_gpu(
 
         // Between layers: blit copy output_buf -> x_buf for next layer's input
         if layer_idx < N_LAYERS - 1 {
+            // Capture draft output after specified layer
+            if let Some((draft_layer, draft_buf)) = &draft_after_layer {
+                if layer_idx == *draft_layer {
+                    let blit = cmd.new_blit_command_encoder();
+                    blit.copy_from_buffer(
+                        &scratch.output_buf, 0,
+                        *draft_buf, 0,
+                        (DIM * std::mem::size_of::<f32>()) as u64,
+                    );
+                    blit.end_encoding();
+                }
+            }
             let blit = cmd.new_blit_command_encoder();
             blit.copy_from_buffer(
                 &scratch.output_buf, 0,
@@ -7654,6 +7681,7 @@ fn run_slow_decode_all_layers_gpu(
     let t3 = std::time::Instant::now();
 
     let result = gpu.read_f32(&scratch.output_buf, DIM);
+    let draft_result = draft_after_layer.as_ref().map(|(_, draft_buf)| gpu.read_f32(draft_buf, DIM));
 
     let t4 = std::time::Instant::now();
 
@@ -7669,7 +7697,7 @@ fn run_slow_decode_all_layers_gpu(
         );
     }
 
-    result
+    (result, draft_result)
 }
 
 /// Run one slow transformer layer for MULTIPLE tokens during prefill.
@@ -8437,6 +8465,11 @@ struct GenerateConfig {
     seed: u64,
     dump_chunks: bool,
     prosody_prefix: String,
+    /// If set, run speculative decoding probe: capture draft output after this many layers
+    /// and compare argmax against full model. 0 = disabled.
+    draft_layers: usize,
+    /// Override number of fast AR codebooks to generate (default 10). Lower = faster decode, coarser audio.
+    num_codebooks_override: usize,
 }
 
 /// Split text into sentence chunks for independent generation.
@@ -8651,71 +8684,56 @@ fn sanitize_for_speech(text: &str) -> String {
 }
 
 fn chunk_text(text: &str) -> Vec<String> {
-    let mut sentences: Vec<String> = Vec::new();
-    let mut current = String::new();
+    // Split into paragraphs on newlines first, then split sentences within each paragraph.
+    // Newline boundaries are always preserved as chunk boundaries (they produce pauses).
+    let mut paragraphs: Vec<Vec<String>> = Vec::new();
 
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\n' {
-            let trimmed = current.trim().to_string();
-            if !trimmed.is_empty() {
-                sentences.push(trimmed);
-            }
-            current.clear();
-            i += 1;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            // Empty line = paragraph break, push empty marker
+            paragraphs.push(Vec::new());
             continue;
         }
 
-        current.push(chars[i]);
-
-        if (chars[i] == '.' || chars[i] == '!' || chars[i] == '?')
-            && (i + 1 >= chars.len() || chars[i + 1] == ' ' || chars[i + 1] == '"'
-                || chars[i + 1] == '\'' || chars[i + 1] == '\n')
-        {
-            if i + 1 < chars.len() && chars[i + 1] == ' ' {
-                i += 1;
+        let mut sentences: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let chars: Vec<char> = trimmed.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            current.push(chars[i]);
+            if (chars[i] == '.' || chars[i] == '!' || chars[i] == '?')
+                && (i + 1 >= chars.len() || chars[i + 1] == ' ' || chars[i + 1] == '"'
+                    || chars[i + 1] == '\'')
+            {
+                if i + 1 < chars.len() && chars[i + 1] == ' ' {
+                    i += 1;
+                }
+                let t = current.trim().to_string();
+                if !t.is_empty() {
+                    sentences.push(t);
+                }
+                current.clear();
             }
-            let trimmed = current.trim().to_string();
-            if !trimmed.is_empty() {
-                sentences.push(trimmed);
+            i += 1;
+        }
+        if !current.trim().is_empty() {
+            sentences.push(current.trim().to_string());
+        }
+        paragraphs.push(sentences);
+    }
+
+    // Flatten: every sentence is its own chunk (no merging).
+    let mut result: Vec<String> = Vec::new();
+    for sentences in &paragraphs {
+        for s in sentences {
+            if !s.is_empty() {
+                result.push(s.clone());
             }
-            current.clear();
-        }
-        i += 1;
-    }
-    if !current.trim().is_empty() {
-        sentences.push(current.trim().to_string());
-    }
-
-    // Merge short sentences so no chunk is too short for the model.
-    // Target: each chunk should have at least ~50 characters (~10 words).
-    let min_chunk_chars = 50;
-    let mut merged: Vec<String> = Vec::new();
-    let mut buf = String::new();
-    for s in &sentences {
-        if buf.is_empty() {
-            buf = s.clone();
-        } else {
-            buf.push(' ');
-            buf.push_str(s);
-        }
-        if buf.len() >= min_chunk_chars {
-            merged.push(buf.clone());
-            buf.clear();
-        }
-    }
-    if !buf.is_empty() {
-        // Attach remainder to last chunk if possible
-        if let Some(last) = merged.last_mut() {
-            last.push(' ');
-            last.push_str(&buf);
-        } else {
-            merged.push(buf);
         }
     }
 
-    merged
+    result
 }
 
 /// DAC decode: convert codebook indices to audio samples (GPU-accelerated version).
@@ -9700,6 +9718,9 @@ fn run_generate(config: &GenerateConfig) {
 
             let gen_start = Instant::now();
             let mut reached_end = false;
+            let mut draft_match_count: usize = 0;
+            let mut draft_total_count: usize = 0;
+            let mut draft_top5_total: usize = 0;
             for step in 0..effective_max {
                 // Suppress im_end before MIN_TOKENS
                 if step < MIN_TOKENS {
@@ -9741,12 +9762,18 @@ fn run_generate(config: &GenerateConfig) {
                 let is_semantic = semantic_token >= tokenizer.semantic_begin_id
                     && semantic_token <= tokenizer.semantic_begin_id + 4095;
 
-                // Fast AR: generate 10 codebook indices (runs for both semantic and non-semantic)
+                // Fast AR: generate codebook indices (runs for both semantic and non-semantic)
                 // For non-semantic tokens, codebook_0 is clamped to 0 (matching Python's a[a < 0] = 0)
                 let codebook_0 = if is_semantic {
                     (semantic_token - tokenizer.semantic_begin_id) as i64
                 } else {
                     0i64
+                };
+
+                let active_codebooks = if config.num_codebooks_override > 0 {
+                    config.num_codebooks_override
+                } else {
+                    NUM_CODEBOOKS
                 };
 
                 let mut codebook_indices: Vec<i64> = Vec::new();
@@ -9763,7 +9790,7 @@ fn run_generate(config: &GenerateConfig) {
                 codebook_indices.push(codebook_0);
                 // Store codebook 0 in prev_tokens_2d[1] (row 1 = codebook 0)
                 prev_tokens_2d[1].push(codebook_0 as usize);
-                for codebook_idx in 1..NUM_CODEBOOKS {
+                for codebook_idx in 1..active_codebooks {
                     let prev_token = *codebook_indices.last().unwrap() as usize;
                     let emb: Vec<f32> = fast_embeddings_2d.row(prev_token).to_vec();
                     // Batched: 4 fast layers + rms_norm + output projection in ONE command buffer
@@ -9781,6 +9808,10 @@ fn run_generate(config: &GenerateConfig) {
                     // Store in per-codebook history (row codebook_idx+1)
                     prev_tokens_2d[codebook_idx + 1].push(token);
                 }
+                // Pad remaining codebooks with 0 for DAC compatibility
+                while codebook_indices.len() < NUM_CODEBOOKS {
+                    codebook_indices.push(0);
+                }
 
                 chunk_codes.push(codebook_indices.clone());
 
@@ -9793,14 +9824,24 @@ fn run_generate(config: &GenerateConfig) {
                 for d in 0..DIM {
                     new_embedding[d] = embeddings[[semantic_token, d]];
                 }
+                let base_norm: f32 = new_embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
                 // Codebook embeddings + scaling ONLY for semantic tokens (Python zeros these for non-semantic)
                 if is_semantic {
+                    let mut cb_contribution = vec![0.0f32; DIM];
                     for cb in 0..NUM_CODEBOOKS {
                         let cb_token = codebook_indices[cb] as usize;
                         let emb_row = cb * CODEBOOK_SIZE + cb_token;
                         for d in 0..DIM {
-                            new_embedding[d] += codebook_embeddings_2d[[emb_row, d]];
+                            cb_contribution[d] += codebook_embeddings_2d[[emb_row, d]];
                         }
+                    }
+                    let cb_norm: f32 = cb_contribution.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if step < 5 || step % 50 == 0 {
+                        println!("  [emb-probe] step={} base_norm={:.3} cb_norm={:.3} ratio={:.3}",
+                            step, base_norm, cb_norm, cb_norm / base_norm);
+                    }
+                    for d in 0..DIM {
+                        new_embedding[d] += cb_contribution[d];
                     }
                     for d in 0..DIM {
                         new_embedding[d] *= scale_factor;
@@ -9812,22 +9853,87 @@ fn run_generate(config: &GenerateConfig) {
                     .iter()
                     .cloned()
                     .collect();
-                // All 28 slow layers in a SINGLE GPU command buffer (1 sync instead of 28)
-                last_hidden = run_slow_decode_all_layers_gpu(
-                    &gpu, &new_embedding, &gpu_layers, &freqs_at_pos,
-                    &mut slow_kv_caches, &slow_scratch, step,
-                );
 
-                let h_buf = gpu.upload_f32(&last_hidden);
-                let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
-                gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
-                let h_normed = gpu.read_f32(&normed_buf, DIM);
-                current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+                if config.draft_layers > 0 {
+                    // Speculative decoding probe: capture draft output after N layers
+                    let draft_buf = gpu.alloc_buffer((DIM * 4) as u64);
+                    let (full_hidden, draft_hidden) = run_slow_decode_all_layers_gpu_inner(
+                        &gpu, &new_embedding, &gpu_layers, &freqs_at_pos,
+                        &mut slow_kv_caches, &slow_scratch, step,
+                        Some((config.draft_layers - 1, &draft_buf)),
+                    );
+                    last_hidden = full_hidden;
+
+                    // Compute full logits
+                    let h_buf = gpu.upload_f32(&last_hidden);
+                    let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+                    gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+                    let h_normed = gpu.read_f32(&normed_buf, DIM);
+                    current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+
+                    // Compute draft logits from draft hidden state
+                    if let Some(draft_h) = draft_hidden {
+                        let dh_buf = gpu.upload_f32(&draft_h);
+                        let dn_buf = gpu.alloc_buffer((DIM * 4) as u64);
+                        gpu.gpu_rms_norm(&dh_buf, &norm_w_buf, &dn_buf, 1, DIM as u32, NORM_EPS);
+                        let dh_normed = gpu.read_f32(&dn_buf, DIM);
+                        let draft_logits = gpu.matvec_f32(&output_w_buf, &dh_normed, VOCAB_SIZE, DIM);
+
+                        // Compare: argmax match
+                        let full_argmax = current_logits.iter().enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+                        let draft_argmax = draft_logits.iter().enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+
+                        // Top-5 overlap
+                        let mut full_top5: Vec<(usize, f32)> = current_logits.iter().enumerate()
+                            .map(|(i, &v)| (i, v)).collect();
+                        full_top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                        let mut draft_top5: Vec<(usize, f32)> = draft_logits.iter().enumerate()
+                            .map(|(i, &v)| (i, v)).collect();
+                        draft_top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                        let full_top5_set: std::collections::HashSet<usize> = full_top5[..5].iter().map(|x| x.0).collect();
+                        let draft_top5_set: std::collections::HashSet<usize> = draft_top5[..5].iter().map(|x| x.0).collect();
+                        let top5_overlap = full_top5_set.intersection(&draft_top5_set).count();
+
+                        draft_total_count += 1;
+                        if full_argmax == draft_argmax { draft_match_count += 1; }
+                        draft_top5_total += top5_overlap;
+
+                        if step < 10 || step % 20 == 0 {
+                            let rate = if draft_total_count > 0 { draft_match_count as f64 / draft_total_count as f64 * 100.0 } else { 0.0 };
+                            println!("  [draft-probe] step={} argmax_match={} full={} draft={} top5={}/5 running={:.1}%",
+                                step, full_argmax == draft_argmax, full_argmax, draft_argmax, top5_overlap, rate);
+                        }
+                    }
+                } else {
+                    // Normal path: all 28 slow layers
+                    last_hidden = run_slow_decode_all_layers_gpu(
+                        &gpu, &new_embedding, &gpu_layers, &freqs_at_pos,
+                        &mut slow_kv_caches, &slow_scratch, step,
+                    );
+
+                    let h_buf = gpu.upload_f32(&last_hidden);
+                    let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+                    gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+                    let h_normed = gpu.read_f32(&normed_buf, DIM);
+                    current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+                }
 
                 current_pos += 1;
             }
             if !reached_end {
                 println!("  Max tokens cap ({}) reached for {} chars. Stopping.", effective_max, chunk_text.len());
+            }
+
+            if config.draft_layers > 0 && draft_total_count > 0 {
+                let accept_rate = draft_match_count as f64 / draft_total_count as f64 * 100.0;
+                let avg_top5 = draft_top5_total as f64 / draft_total_count as f64;
+                println!("\n  === SPEC PROBE RESULTS (draft_layers={}) ===", config.draft_layers);
+                println!("  Argmax match: {}/{} ({:.1}%)", draft_match_count, draft_total_count, accept_rate);
+                println!("  Avg top-5 overlap: {:.2}/5", avg_top5);
+                println!("  Viable for spec decode: {}", if accept_rate > 40.0 { "YES" } else { "NO (need >40%)" });
+                println!();
             }
 
             final_gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
@@ -11090,12 +11196,14 @@ fn main() {
     let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
     let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
     let mut max_tokens: usize = 5000;
-    let mut temperature: f32 = 0.4;
+    let mut temperature: f32 = 0.5;
     let mut top_k: usize = 0;  // unused, Python has no top-k
     let mut top_p: f32 = 0.7;
     let mut seed: u64 = 42;
     let mut dump_chunks: bool = false;
     let mut prosody_prefix: String = "[steady, measured]".to_string();
+    let mut draft_layers: usize = 0;
+    let mut num_codebooks_override: usize = 0; // 0 = use default (10)
 
     let mut i = 1;
     while i < args.len() {
@@ -11151,6 +11259,14 @@ fn main() {
                 i += 1;
                 prosody_prefix = args[i].clone();
             }
+            "--draft-layers" => {
+                i += 1;
+                draft_layers = args[i].parse().expect("bad --draft-layers");
+            }
+            "--num-codebooks" => {
+                i += 1;
+                num_codebooks_override = args[i].parse().expect("bad --num-codebooks");
+            }
             _ => {
                 eprintln!("Unknown arg: {}", args[i]);
                 eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate|stream]");
@@ -11189,6 +11305,8 @@ fn main() {
                 seed,
                 dump_chunks,
                 prosody_prefix: prosody_prefix.clone(),
+                draft_layers,
+                num_codebooks_override,
             };
             run_generate(&config);
         }
@@ -11206,6 +11324,8 @@ fn main() {
                 seed,
                 dump_chunks,
                 prosody_prefix: prosody_prefix.clone(),
+                draft_layers,
+                num_codebooks_override,
             };
             run_stream(&config);
         }
