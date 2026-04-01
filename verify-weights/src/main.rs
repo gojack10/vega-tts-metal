@@ -3364,6 +3364,7 @@ const FAST_HEAD_DIM: usize = 64;
 const FAST_INTERMEDIATE_SIZE: usize = 3072;
 const N_FAST_LAYERS: usize = 4;
 const CODEBOOK_SIZE: usize = 4096;
+const FAST_LOGIT_SIZE: usize = 1024; // Only first 1024 of 4096 logits are sampled
 const NUM_CODEBOOKS: usize = 10;
 const SEMANTIC_BEGIN_ID: i64 = 151658;
 
@@ -3433,7 +3434,7 @@ struct FastDecodeScratch {
     gate_up_buf: metal::Buffer,     // [FAST_INTERMEDIATE_SIZE]
     ffn_out_buf: metal::Buffer,     // [FAST_DIM]
     output_buf: metal::Buffer,      // [FAST_DIM]
-    logits_buf: metal::Buffer,      // [CODEBOOK_SIZE] for output projection
+    logits_buf: metal::Buffer,      // [FAST_LOGIT_SIZE] for output projection
 }
 
 impl FastDecodeScratch {
@@ -3455,7 +3456,7 @@ impl FastDecodeScratch {
             gate_up_buf: gpu.alloc_buffer((FAST_INTERMEDIATE_SIZE * 4) as u64),
             ffn_out_buf: gpu.alloc_buffer((FAST_DIM * 4) as u64),
             output_buf: gpu.alloc_buffer((FAST_DIM * 4) as u64),
-            logits_buf: gpu.alloc_buffer((CODEBOOK_SIZE * 4) as u64),
+            logits_buf: gpu.alloc_buffer((FAST_LOGIT_SIZE * 4) as u64),
         }
     }
 }
@@ -3761,7 +3762,7 @@ fn run_fast_decode_all_layers_gpu(
         // RMSNorm on the final hidden state (output_buf -> h_norm_buf)
         gpu.encode_rms_norm(cmd, &scratch.output_buf, norm_w, &scratch.h_norm_buf, 1, FAST_DIM as u32, NORM_EPS);
         // Output projection matvec (h_norm -> logits)
-        gpu.encode_matvec(cmd, out_w, &scratch.h_norm_buf, &scratch.logits_buf, CODEBOOK_SIZE as u32, FAST_DIM as u32);
+        gpu.encode_matvec(cmd, out_w, &scratch.h_norm_buf, &scratch.logits_buf, FAST_LOGIT_SIZE as u32, FAST_DIM as u32);
     }
 
     cmd.commit();
@@ -3769,7 +3770,7 @@ fn run_fast_decode_all_layers_gpu(
 
     // Read back logits if output projection was done, otherwise read hidden state
     if output_norm_w.is_some() {
-        gpu.read_f32(&scratch.logits_buf, CODEBOOK_SIZE)
+        gpu.read_f32(&scratch.logits_buf, FAST_LOGIT_SIZE)
     } else {
         gpu.read_f32(&scratch.output_buf, FAST_DIM)
     }
@@ -9889,7 +9890,7 @@ fn run_generate(config: &GenerateConfig) {
                     // Codebook rep penalty: 16-token window per codebook (matching Python)
                     let cb_row = &prev_tokens_2d[codebook_idx + 1];
                     let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
-                    let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng,
+                    let token = sample_logits(&fast_logits, config.temperature, config.top_k, config.top_p, &mut rng,
                         if cb_window.is_empty() { None } else { Some(cb_window) });
                     codebook_indices.push(token as i64);
                     // Store in per-codebook history (row codebook_idx+1)
@@ -10798,7 +10799,7 @@ fn run_stream(config: &GenerateConfig) {
                 );
                 let cb_row = &prev_tokens_2d[codebook_idx + 1];
                 let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
-                let token = sample_logits(&fast_logits[..1024], config.temperature, config.top_k, config.top_p, &mut rng,
+                let token = sample_logits(&fast_logits, config.temperature, config.top_k, config.top_p, &mut rng,
                     if cb_window.is_empty() { None } else { Some(cb_window) });
                 codebook_indices.push(token as i64);
                 prev_tokens_2d[codebook_idx + 1].push(token);
