@@ -10816,8 +10816,12 @@ fn split_comma_heavy(text: &str) -> String {
     let mut i = 0;
 
     while i <= chars.len() {
+        // Don't treat decimal points (e.g. "4.6") as sentence boundaries.
+        let is_period = chars[i] == '.'
+            && !(i > 0 && i + 1 < chars.len()
+                 && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit());
         let is_end = i == chars.len()
-            || chars[i] == '.' || chars[i] == '!' || chars[i] == '?';
+            || is_period || chars[i] == '!' || chars[i] == '?';
 
         if is_end {
             let sentence = &chars[sentence_start..i];
