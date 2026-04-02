@@ -11,8 +11,9 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::hash::{Hash, Hasher};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write as IoWrite};
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::Instant;
 
@@ -8599,14 +8600,111 @@ fn snapshot_kv_caches(caches: &[GpuSlowKvCache]) -> KvSnapshot {
 }
 
 /// Restore all slow KV caches from a KvSnapshot.
+/// If snapshot.max_seq == 0 (e.g. loaded from disk cache), the max_seq check is skipped.
 fn restore_kv_caches(caches: &mut [GpuSlowKvCache], snapshot: &KvSnapshot) {
     assert_eq!(caches.len(), snapshot.k_data.len(), "cache count mismatch");
     for (i, cache) in caches.iter_mut().enumerate() {
         assert_eq!(cache.n_heads, snapshot.n_heads, "n_heads mismatch on layer {}", i);
-        assert_eq!(cache.max_seq, snapshot.max_seq, "max_seq mismatch on layer {}", i);
+        if snapshot.max_seq != 0 {
+            assert_eq!(cache.max_seq, snapshot.max_seq, "max_seq mismatch on layer {}", i);
+        }
         assert_eq!(cache.head_dim, snapshot.head_dim, "head_dim mismatch on layer {}", i);
         cache.restore(&snapshot.k_data[i], &snapshot.v_data[i], snapshot.len);
     }
+}
+
+// =====================================================================
+// Cached Reference KV State (save/load to disk)
+// =====================================================================
+
+fn compute_ref_cache_hash(ref_codes_raw: &[i64], prosody_prefix: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for &v in ref_codes_raw { v.hash(&mut hasher); }
+    prosody_prefix.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn save_ref_kv_cache(
+    path: &Path,
+    hash: u64,
+    snapshot: &KvSnapshot,
+    breath_snapshot: &KvSnapshot,
+) -> std::io::Result<()> {
+    let mut f = BufWriter::new(fs::File::create(path)?);
+    f.write_all(b"FSKV0001")?;
+    f.write_all(&hash.to_le_bytes())?;
+    f.write_all(&(snapshot.k_data.len() as u32).to_le_bytes())?; // n_layers
+    f.write_all(&(snapshot.n_heads as u32).to_le_bytes())?;
+    f.write_all(&(snapshot.head_dim as u32).to_le_bytes())?;
+    // Normal snapshot
+    f.write_all(&(snapshot.len as u32).to_le_bytes())?;
+    for layer in 0..snapshot.k_data.len() {
+        f.write_all(&snapshot.k_data[layer])?;
+        f.write_all(&snapshot.v_data[layer])?;
+    }
+    // Breath snapshot
+    f.write_all(&(breath_snapshot.len as u32).to_le_bytes())?;
+    for layer in 0..breath_snapshot.k_data.len() {
+        f.write_all(&breath_snapshot.k_data[layer])?;
+        f.write_all(&breath_snapshot.v_data[layer])?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+fn load_ref_kv_cache(
+    path: &Path,
+    expected_hash: u64,
+) -> Option<(KvSnapshot, KvSnapshot)> {
+    let mut f = BufReader::new(fs::File::open(path).ok()?);
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).ok()?;
+    if &magic != b"FSKV0001" { return None; }
+    let mut buf8 = [0u8; 8];
+    f.read_exact(&mut buf8).ok()?;
+    let hash = u64::from_le_bytes(buf8);
+    if hash != expected_hash { return None; }
+    let mut buf4 = [0u8; 4];
+    f.read_exact(&mut buf4).ok()?;
+    let n_layers = u32::from_le_bytes(buf4) as usize;
+    f.read_exact(&mut buf4).ok()?;
+    let n_heads = u32::from_le_bytes(buf4) as usize;
+    f.read_exact(&mut buf4).ok()?;
+    let head_dim = u32::from_le_bytes(buf4) as usize;
+
+    // Read normal snapshot
+    f.read_exact(&mut buf4).ok()?;
+    let len = u32::from_le_bytes(buf4) as usize;
+    let layer_bytes = n_heads * len * head_dim * std::mem::size_of::<f32>();
+    let mut k_data = Vec::with_capacity(n_layers);
+    let mut v_data = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        let mut k = vec![0u8; layer_bytes];
+        let mut v = vec![0u8; layer_bytes];
+        f.read_exact(&mut k).ok()?;
+        f.read_exact(&mut v).ok()?;
+        k_data.push(k);
+        v_data.push(v);
+    }
+    let snapshot = KvSnapshot { k_data, v_data, len, n_heads, max_seq: 0, head_dim };
+
+    // Read breath snapshot
+    f.read_exact(&mut buf4).ok()?;
+    let breath_len = u32::from_le_bytes(buf4) as usize;
+    let breath_layer_bytes = n_heads * breath_len * head_dim * std::mem::size_of::<f32>();
+    let mut bk_data = Vec::with_capacity(n_layers);
+    let mut bv_data = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        let mut k = vec![0u8; breath_layer_bytes];
+        let mut v = vec![0u8; breath_layer_bytes];
+        f.read_exact(&mut k).ok()?;
+        f.read_exact(&mut v).ok()?;
+        bk_data.push(k);
+        bv_data.push(v);
+    }
+    let breath_snapshot = KvSnapshot { k_data: bk_data, v_data: bv_data, len: breath_len, n_heads, max_seq: 0, head_dim };
+
+    Some((snapshot, breath_snapshot))
 }
 
 /// GPU-resident KV cache for one fast transformer layer.
@@ -10544,6 +10642,8 @@ struct GenerateConfig {
     draft_layers: usize,
     /// Override number of fast AR codebooks to generate (default 10). Lower = faster decode, coarser audio.
     num_codebooks_override: usize,
+    /// Path to a cached reference KV state file. If present and valid, skip reference prefill.
+    ref_cache: Option<PathBuf>,
 }
 
 /// Split text into sentence chunks for independent generation.
@@ -11915,129 +12015,245 @@ fn run_generate(config: &GenerateConfig) {
         .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
         .collect();
 
-    // Prefill reference prefix through 28 layers (all-GPU path)
-    let ref_prefill_start = Instant::now();
-    let ref_freqs: Vec<f32> = freqs_cis
-        .slice(s![0..ref_prefix_len, .., ..])
-        .iter()
-        .cloned()
-        .collect();
-    let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
+    // Compute cache hash for invalidation
+    let ref_cache_hash = compute_ref_cache_hash(&ref_codes_raw, &config.prosody_prefix);
 
-    // Allocate PrefillScratch and upload initial embeddings to GPU
+    // Allocate PrefillScratch (needed even for cache-hit path, used later in text prefill)
     let prefill_scratch = PrefillScratch::new(&gpu, global_max_seq);
-    let x_ref_flat = x_ref.as_slice().unwrap();
-    let mut x_gpu_a = gpu.upload_f32(x_ref_flat);
-    let mut x_gpu_b = gpu.alloc_buffer((ref_prefix_len * DIM * 4) as u64);
 
-    for layer_idx in 0..N_LAYERS {
-        prefill_slow_layer_gpu_metal(
-            &gpu,
-            &x_gpu_a,
-            &x_gpu_b,
-            &gpu_layers[layer_idx],
-            &prefill_scratch,
-            &mut slow_kv_caches[layer_idx],
-            &ref_freqs_gpu,
-            ref_prefix_len as u32,
-            layer_idx,
-        );
-        // Swap: output of this layer becomes input for next layer
-        std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
-    }
-    // After the loop, x_gpu_a holds the final output (due to the last swap)
-    let x_ref_out_flat = gpu.read_f32(&x_gpu_a, ref_prefix_len * DIM);
-    let _x_ref_out = Array2::from_shape_vec((ref_prefix_len, DIM), x_ref_out_flat)
-        .expect("reshape ref prefill output");
-    let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
-    println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
+    // Try loading cached KV state, or compute from scratch
+    let (kv_snapshot, kv_snapshot_breath, breath_prefix_len_effective) = if let Some(ref cache_path) = config.ref_cache {
+        if let Some((snap, breath_snap)) = load_ref_kv_cache(cache_path, ref_cache_hash) {
+            let breath_len = breath_snap.len;
+            println!("  Loaded cached KV state from {} ({} + {} positions)", cache_path.display(), snap.len, breath_len);
+            (snap, breath_snap, breath_len)
+        } else {
+            // Cache miss — do prefill and save
+            let ref_prefill_start = Instant::now();
+            let ref_freqs: Vec<f32> = freqs_cis
+                .slice(s![0..ref_prefix_len, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+            let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
 
-    // Snapshot KV caches (reference prefix is now stored in all 28 layers)
-    let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
-    let effective_prefix_len = ref_prefix_len;
-    println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, effective_prefix_len);
+            let x_ref_flat = x_ref.as_slice().unwrap();
+            let mut x_gpu_a = gpu.upload_f32(x_ref_flat);
+            let mut x_gpu_b = gpu.alloc_buffer((ref_prefix_len * DIM * 4) as u64);
 
-    // Build a second reference prefix for chunk 0 with [quick breath] tag
-    let breath_ref_text_str = if config.prosody_prefix.is_empty() {
-        "[quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
-    } else {
-        format!("{} [quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
-    };
-    let breath_ref_tokens = tokenizer.encode(&breath_ref_text_str);
-    let mut breath_prefix_row0: Vec<i64> = Vec::new();
-    breath_prefix_row0.push(tokenizer.interleave_id as i64);
-    for &t in &speaker_tokens { breath_prefix_row0.push(t as i64); }
-    for &t in &breath_ref_tokens { breath_prefix_row0.push(t as i64); }
-    let breath_vq_start = breath_prefix_row0.len();
-    for t in 0..ref_t_len {
-        breath_prefix_row0.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
-    }
-    for &t in &speaker_tokens { breath_prefix_row0.push(tokenizer.im_end_id as i64); }
-    // Fix: add im_end then speaker tokens (same structure as normal prefix)
-    let breath_prefix_row0 = {
-        let mut v: Vec<i64> = Vec::new();
-        v.push(tokenizer.interleave_id as i64);
-        for &t in &speaker_tokens { v.push(t as i64); }
-        for &t in &breath_ref_tokens { v.push(t as i64); }
-        let vqs = v.len();
-        for t in 0..ref_t_len {
-            v.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
-        }
-        v.push(tokenizer.im_end_id as i64);
-        for &t in &speaker_tokens { v.push(t as i64); }
-        (v, vqs)
-    };
-    let breath_vq_start = breath_prefix_row0.1;
-    let breath_prefix_row0 = breath_prefix_row0.0;
-    let breath_prefix_len = breath_prefix_row0.len();
-
-    let mut breath_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; breath_prefix_len]; NUM_CODEBOOKS + 1];
-    for t in 0..breath_prefix_len { breath_prefix_multi[0][t] = breath_prefix_row0[t]; }
-    for cb in 0..NUM_CODEBOOKS {
-        for t_offset in 0..ref_t_len {
-            let pos = breath_vq_start + t_offset;
-            breath_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
-        }
-    }
-
-    let mut x_breath = Array2::<f32>::zeros((breath_prefix_len, DIM));
-    for t in 0..breath_prefix_len {
-        let token_id = breath_prefix_multi[0][t] as usize;
-        for d in 0..DIM { x_breath[[t, d]] = embeddings[[token_id, d]]; }
-        let is_semantic = token_id >= tokenizer.semantic_begin_id
-            && token_id <= (tokenizer.semantic_begin_id + 4095);
-        if is_semantic {
-            let mut vq_sum = vec![0.0f32; DIM];
-            for cb in 0..NUM_CODEBOOKS {
-                let cb_token = breath_prefix_multi[cb + 1][t] as usize;
-                let emb_row = cb * CODEBOOK_SIZE + cb_token;
-                for d in 0..DIM { vq_sum[d] += codebook_embeddings_2d[[emb_row, d]]; }
+            for layer_idx in 0..N_LAYERS {
+                prefill_slow_layer_gpu_metal(
+                    &gpu,
+                    &x_gpu_a,
+                    &x_gpu_b,
+                    &gpu_layers[layer_idx],
+                    &prefill_scratch,
+                    &mut slow_kv_caches[layer_idx],
+                    &ref_freqs_gpu,
+                    ref_prefix_len as u32,
+                    layer_idx,
+                );
+                std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
             }
-            for d in 0..DIM { x_breath[[t, d]] = (x_breath[[t, d]] + vq_sum[d]) * scale_factor; }
-        }
-    }
+            let x_ref_out_flat = gpu.read_f32(&x_gpu_a, ref_prefix_len * DIM);
+            let _x_ref_out = Array2::from_shape_vec((ref_prefix_len, DIM), x_ref_out_flat)
+                .expect("reshape ref prefill output");
+            let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
+            println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
 
-    // Prefill breath prefix through all layers
-    // Reset KV caches first
-    for cache in slow_kv_caches.iter_mut() { cache.len = 0; }
-    let breath_freqs: Vec<f32> = freqs_cis
-        .slice(s![0..breath_prefix_len, .., ..])
-        .iter().cloned().collect();
-    let breath_freqs_gpu = gpu.upload_f32(&breath_freqs);
-    let x_breath_flat = x_breath.as_slice().unwrap();
-    let mut x_gpu_a = gpu.upload_f32(x_breath_flat);
-    let mut x_gpu_b = gpu.alloc_buffer((breath_prefix_len * DIM * 4) as u64);
-    for layer_idx in 0..N_LAYERS {
-        prefill_slow_layer_gpu_metal(
-            &gpu, &x_gpu_a, &x_gpu_b, &gpu_layers[layer_idx], &prefill_scratch,
-            &mut slow_kv_caches[layer_idx], &breath_freqs_gpu,
-            breath_prefix_len as u32, layer_idx,
-        );
-        std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
-    }
-    let kv_snapshot_breath = snapshot_kv_caches(&slow_kv_caches);
-    let breath_prefix_len_effective = breath_prefix_len;
-    println!("  Breath prefix: {} tokens, KV snapshot taken", breath_prefix_len);
+            let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
+            println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
+
+            // Build breath prefix
+            let breath_ref_text_str = if config.prosody_prefix.is_empty() {
+                "[quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
+            } else {
+                format!("{} [quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
+            };
+            let breath_ref_tokens = tokenizer.encode(&breath_ref_text_str);
+            let breath_prefix_row0 = {
+                let mut v: Vec<i64> = Vec::new();
+                v.push(tokenizer.interleave_id as i64);
+                for &t in &speaker_tokens { v.push(t as i64); }
+                for &t in &breath_ref_tokens { v.push(t as i64); }
+                let vqs = v.len();
+                for t in 0..ref_t_len {
+                    v.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
+                }
+                v.push(tokenizer.im_end_id as i64);
+                for &t in &speaker_tokens { v.push(t as i64); }
+                (v, vqs)
+            };
+            let breath_vq_start = breath_prefix_row0.1;
+            let breath_prefix_row0 = breath_prefix_row0.0;
+            let breath_prefix_len = breath_prefix_row0.len();
+
+            let mut breath_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; breath_prefix_len]; NUM_CODEBOOKS + 1];
+            for t in 0..breath_prefix_len { breath_prefix_multi[0][t] = breath_prefix_row0[t]; }
+            for cb in 0..NUM_CODEBOOKS {
+                for t_offset in 0..ref_t_len {
+                    let pos = breath_vq_start + t_offset;
+                    breath_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
+                }
+            }
+
+            let mut x_breath = Array2::<f32>::zeros((breath_prefix_len, DIM));
+            for t in 0..breath_prefix_len {
+                let token_id = breath_prefix_multi[0][t] as usize;
+                for d in 0..DIM { x_breath[[t, d]] = embeddings[[token_id, d]]; }
+                let is_semantic = token_id >= tokenizer.semantic_begin_id
+                    && token_id <= (tokenizer.semantic_begin_id + 4095);
+                if is_semantic {
+                    let mut vq_sum = vec![0.0f32; DIM];
+                    for cb in 0..NUM_CODEBOOKS {
+                        let cb_token = breath_prefix_multi[cb + 1][t] as usize;
+                        let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                        for d in 0..DIM { vq_sum[d] += codebook_embeddings_2d[[emb_row, d]]; }
+                    }
+                    for d in 0..DIM { x_breath[[t, d]] = (x_breath[[t, d]] + vq_sum[d]) * scale_factor; }
+                }
+            }
+
+            // Prefill breath prefix through all layers
+            for cache in slow_kv_caches.iter_mut() { cache.len = 0; }
+            let breath_freqs: Vec<f32> = freqs_cis
+                .slice(s![0..breath_prefix_len, .., ..])
+                .iter().cloned().collect();
+            let breath_freqs_gpu = gpu.upload_f32(&breath_freqs);
+            let x_breath_flat = x_breath.as_slice().unwrap();
+            let mut x_gpu_a = gpu.upload_f32(x_breath_flat);
+            let mut x_gpu_b = gpu.alloc_buffer((breath_prefix_len * DIM * 4) as u64);
+            for layer_idx in 0..N_LAYERS {
+                prefill_slow_layer_gpu_metal(
+                    &gpu, &x_gpu_a, &x_gpu_b, &gpu_layers[layer_idx], &prefill_scratch,
+                    &mut slow_kv_caches[layer_idx], &breath_freqs_gpu,
+                    breath_prefix_len as u32, layer_idx,
+                );
+                std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
+            }
+            let kv_snapshot_breath = snapshot_kv_caches(&slow_kv_caches);
+            let breath_prefix_len_effective = breath_prefix_len;
+            println!("  Breath prefix: {} tokens, KV snapshot taken", breath_prefix_len);
+
+            // Save cache to disk
+            save_ref_kv_cache(cache_path, ref_cache_hash, &kv_snapshot, &kv_snapshot_breath)
+                .unwrap_or_else(|e| eprintln!("Warning: failed to save ref KV cache: {}", e));
+            println!("  Saved KV cache to {}", cache_path.display());
+
+            (kv_snapshot, kv_snapshot_breath, breath_prefix_len_effective)
+        }
+    } else {
+        // No cache path specified — always compute
+        let ref_prefill_start = Instant::now();
+        let ref_freqs: Vec<f32> = freqs_cis
+            .slice(s![0..ref_prefix_len, .., ..])
+            .iter()
+            .cloned()
+            .collect();
+        let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
+
+        let x_ref_flat = x_ref.as_slice().unwrap();
+        let mut x_gpu_a = gpu.upload_f32(x_ref_flat);
+        let mut x_gpu_b = gpu.alloc_buffer((ref_prefix_len * DIM * 4) as u64);
+
+        for layer_idx in 0..N_LAYERS {
+            prefill_slow_layer_gpu_metal(
+                &gpu,
+                &x_gpu_a,
+                &x_gpu_b,
+                &gpu_layers[layer_idx],
+                &prefill_scratch,
+                &mut slow_kv_caches[layer_idx],
+                &ref_freqs_gpu,
+                ref_prefix_len as u32,
+                layer_idx,
+            );
+            std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
+        }
+        let x_ref_out_flat = gpu.read_f32(&x_gpu_a, ref_prefix_len * DIM);
+        let _x_ref_out = Array2::from_shape_vec((ref_prefix_len, DIM), x_ref_out_flat)
+            .expect("reshape ref prefill output");
+        let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
+        println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
+
+        let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
+        println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
+
+        // Build breath prefix
+        let breath_ref_text_str = if config.prosody_prefix.is_empty() {
+            "[quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
+        } else {
+            format!("{} [quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
+        };
+        let breath_ref_tokens = tokenizer.encode(&breath_ref_text_str);
+        let breath_prefix_row0 = {
+            let mut v: Vec<i64> = Vec::new();
+            v.push(tokenizer.interleave_id as i64);
+            for &t in &speaker_tokens { v.push(t as i64); }
+            for &t in &breath_ref_tokens { v.push(t as i64); }
+            let vqs = v.len();
+            for t in 0..ref_t_len {
+                v.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
+            }
+            v.push(tokenizer.im_end_id as i64);
+            for &t in &speaker_tokens { v.push(t as i64); }
+            (v, vqs)
+        };
+        let breath_vq_start = breath_prefix_row0.1;
+        let breath_prefix_row0 = breath_prefix_row0.0;
+        let breath_prefix_len = breath_prefix_row0.len();
+
+        let mut breath_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; breath_prefix_len]; NUM_CODEBOOKS + 1];
+        for t in 0..breath_prefix_len { breath_prefix_multi[0][t] = breath_prefix_row0[t]; }
+        for cb in 0..NUM_CODEBOOKS {
+            for t_offset in 0..ref_t_len {
+                let pos = breath_vq_start + t_offset;
+                breath_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
+            }
+        }
+
+        let mut x_breath = Array2::<f32>::zeros((breath_prefix_len, DIM));
+        for t in 0..breath_prefix_len {
+            let token_id = breath_prefix_multi[0][t] as usize;
+            for d in 0..DIM { x_breath[[t, d]] = embeddings[[token_id, d]]; }
+            let is_semantic = token_id >= tokenizer.semantic_begin_id
+                && token_id <= (tokenizer.semantic_begin_id + 4095);
+            if is_semantic {
+                let mut vq_sum = vec![0.0f32; DIM];
+                for cb in 0..NUM_CODEBOOKS {
+                    let cb_token = breath_prefix_multi[cb + 1][t] as usize;
+                    let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                    for d in 0..DIM { vq_sum[d] += codebook_embeddings_2d[[emb_row, d]]; }
+                }
+                for d in 0..DIM { x_breath[[t, d]] = (x_breath[[t, d]] + vq_sum[d]) * scale_factor; }
+            }
+        }
+
+        // Prefill breath prefix through all layers
+        for cache in slow_kv_caches.iter_mut() { cache.len = 0; }
+        let breath_freqs: Vec<f32> = freqs_cis
+            .slice(s![0..breath_prefix_len, .., ..])
+            .iter().cloned().collect();
+        let breath_freqs_gpu = gpu.upload_f32(&breath_freqs);
+        let x_breath_flat = x_breath.as_slice().unwrap();
+        let mut x_gpu_a = gpu.upload_f32(x_breath_flat);
+        let mut x_gpu_b = gpu.alloc_buffer((breath_prefix_len * DIM * 4) as u64);
+        for layer_idx in 0..N_LAYERS {
+            prefill_slow_layer_gpu_metal(
+                &gpu, &x_gpu_a, &x_gpu_b, &gpu_layers[layer_idx], &prefill_scratch,
+                &mut slow_kv_caches[layer_idx], &breath_freqs_gpu,
+                breath_prefix_len as u32, layer_idx,
+            );
+            std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
+        }
+        let kv_snapshot_breath = snapshot_kv_caches(&slow_kv_caches);
+        let breath_prefix_len_effective = breath_prefix_len;
+        println!("  Breath prefix: {} tokens, KV snapshot taken", breath_prefix_len);
+
+        (kv_snapshot, kv_snapshot_breath, breath_prefix_len_effective)
+    };
+
+    let effective_prefix_len = ref_prefix_len;
 
     // ========== STEP 4B: GENERATE CHUNKS IN BATCHED TRIPLETS ==========
     // Batched decode: process up to 3 chunks simultaneously using bf16_matvec_batch3.
@@ -12928,108 +13144,233 @@ fn run_stream(config: &GenerateConfig) {
         .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
         .collect();
 
-    let ref_prefill_start = Instant::now();
-    let ref_freqs: Vec<f32> = freqs_cis
-        .slice(s![0..ref_prefix_len, .., ..])
-        .iter()
-        .cloned()
-        .collect();
-    let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
+    // Compute cache hash for invalidation
+    let ref_cache_hash = compute_ref_cache_hash(&ref_codes_raw, &config.prosody_prefix);
 
+    // Allocate PrefillScratch (needed even for cache-hit path, used later in text prefill)
     let prefill_scratch = PrefillScratch::new(&gpu, global_max_seq);
-    let x_ref_flat = x_ref.as_slice().unwrap();
-    let mut x_gpu_a = gpu.upload_f32(x_ref_flat);
-    let mut x_gpu_b = gpu.alloc_buffer((ref_prefix_len * DIM * 4) as u64);
 
-    for layer_idx in 0..N_LAYERS {
-        prefill_slow_layer_gpu_metal(
-            &gpu,
-            &x_gpu_a,
-            &x_gpu_b,
-            &gpu_layers[layer_idx],
-            &prefill_scratch,
-            &mut slow_kv_caches[layer_idx],
-            &ref_freqs_gpu,
-            ref_prefix_len as u32,
-            layer_idx,
-        );
-        std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
-    }
-    let x_ref_out_flat = gpu.read_f32(&x_gpu_a, ref_prefix_len * DIM);
-    let _x_ref_out = Array2::from_shape_vec((ref_prefix_len, DIM), x_ref_out_flat)
-        .expect("reshape ref prefill output");
-    let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
-    println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
+    // Try loading cached KV state, or compute from scratch
+    let (kv_snapshot, kv_snapshot_breath, breath_prefix_len_effective) = if let Some(ref cache_path) = config.ref_cache {
+        if let Some((snap, breath_snap)) = load_ref_kv_cache(cache_path, ref_cache_hash) {
+            let breath_len = breath_snap.len;
+            println!("  Loaded cached KV state from {} ({} + {} positions)", cache_path.display(), snap.len, breath_len);
+            (snap, breath_snap, breath_len)
+        } else {
+            // Cache miss — do prefill and save
+            let ref_prefill_start = Instant::now();
+            let ref_freqs: Vec<f32> = freqs_cis
+                .slice(s![0..ref_prefix_len, .., ..])
+                .iter()
+                .cloned()
+                .collect();
+            let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
+
+            let x_ref_flat = x_ref.as_slice().unwrap();
+            let mut x_gpu_a = gpu.upload_f32(x_ref_flat);
+            let mut x_gpu_b = gpu.alloc_buffer((ref_prefix_len * DIM * 4) as u64);
+
+            for layer_idx in 0..N_LAYERS {
+                prefill_slow_layer_gpu_metal(
+                    &gpu,
+                    &x_gpu_a,
+                    &x_gpu_b,
+                    &gpu_layers[layer_idx],
+                    &prefill_scratch,
+                    &mut slow_kv_caches[layer_idx],
+                    &ref_freqs_gpu,
+                    ref_prefix_len as u32,
+                    layer_idx,
+                );
+                std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
+            }
+            let x_ref_out_flat = gpu.read_f32(&x_gpu_a, ref_prefix_len * DIM);
+            let _x_ref_out = Array2::from_shape_vec((ref_prefix_len, DIM), x_ref_out_flat)
+                .expect("reshape ref prefill output");
+            let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
+            println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
+
+            let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
+            println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
+
+            // Build breath prefix
+            let breath_ref_text_str = if config.prosody_prefix.is_empty() {
+                "[quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
+            } else {
+                format!("{} [quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
+            };
+            let breath_ref_tokens = tokenizer.encode(&breath_ref_text_str);
+            let mut breath_prefix_row0: Vec<i64> = Vec::new();
+            breath_prefix_row0.push(tokenizer.interleave_id as i64);
+            for &t in &speaker_tokens { breath_prefix_row0.push(t as i64); }
+            for &t in &breath_ref_tokens { breath_prefix_row0.push(t as i64); }
+            let breath_vq_start = breath_prefix_row0.len();
+            for t in 0..ref_t_len {
+                breath_prefix_row0.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
+            }
+            breath_prefix_row0.push(tokenizer.im_end_id as i64);
+            for &t in &speaker_tokens { breath_prefix_row0.push(t as i64); }
+            let breath_prefix_len = breath_prefix_row0.len();
+
+            let mut breath_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; breath_prefix_len]; NUM_CODEBOOKS + 1];
+            for t in 0..breath_prefix_len { breath_prefix_multi[0][t] = breath_prefix_row0[t]; }
+            for cb in 0..NUM_CODEBOOKS {
+                for t_offset in 0..ref_t_len {
+                    let pos = breath_vq_start + t_offset;
+                    breath_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
+                }
+            }
+
+            let mut x_breath = Array2::<f32>::zeros((breath_prefix_len, DIM));
+            for t in 0..breath_prefix_len {
+                let token_id = breath_prefix_multi[0][t] as usize;
+                for d in 0..DIM { x_breath[[t, d]] = embeddings[[token_id, d]]; }
+                let is_semantic = token_id >= tokenizer.semantic_begin_id
+                    && token_id <= (tokenizer.semantic_begin_id + 4095);
+                if is_semantic {
+                    let mut vq_sum = vec![0.0f32; DIM];
+                    for cb in 0..NUM_CODEBOOKS {
+                        let cb_token = breath_prefix_multi[cb + 1][t] as usize;
+                        let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                        for d in 0..DIM { vq_sum[d] += codebook_embeddings_2d[[emb_row, d]]; }
+                    }
+                    for d in 0..DIM { x_breath[[t, d]] = (x_breath[[t, d]] + vq_sum[d]) * scale_factor; }
+                }
+            }
+
+            for cache in slow_kv_caches.iter_mut() { cache.len = 0; }
+            let breath_freqs: Vec<f32> = freqs_cis
+                .slice(s![0..breath_prefix_len, .., ..])
+                .iter().cloned().collect();
+            let breath_freqs_gpu = gpu.upload_f32(&breath_freqs);
+            let x_breath_flat = x_breath.as_slice().unwrap();
+            let mut x_gpu_a = gpu.upload_f32(x_breath_flat);
+            let mut x_gpu_b = gpu.alloc_buffer((breath_prefix_len * DIM * 4) as u64);
+            for layer_idx in 0..N_LAYERS {
+                prefill_slow_layer_gpu_metal(
+                    &gpu, &x_gpu_a, &x_gpu_b, &gpu_layers[layer_idx], &prefill_scratch,
+                    &mut slow_kv_caches[layer_idx], &breath_freqs_gpu,
+                    breath_prefix_len as u32, layer_idx,
+                );
+                std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
+            }
+            let kv_snapshot_breath = snapshot_kv_caches(&slow_kv_caches);
+            let breath_prefix_len_effective = breath_prefix_len;
+            println!("  Breath prefix: {} tokens, KV snapshot taken", breath_prefix_len);
+
+            // Save cache to disk
+            save_ref_kv_cache(cache_path, ref_cache_hash, &kv_snapshot, &kv_snapshot_breath)
+                .unwrap_or_else(|e| eprintln!("Warning: failed to save ref KV cache: {}", e));
+            println!("  Saved KV cache to {}", cache_path.display());
+
+            (kv_snapshot, kv_snapshot_breath, breath_prefix_len_effective)
+        }
+    } else {
+        // No cache path specified — always compute
+        let ref_prefill_start = Instant::now();
+        let ref_freqs: Vec<f32> = freqs_cis
+            .slice(s![0..ref_prefix_len, .., ..])
+            .iter()
+            .cloned()
+            .collect();
+        let ref_freqs_gpu = gpu.upload_f32(&ref_freqs);
+
+        let x_ref_flat = x_ref.as_slice().unwrap();
+        let mut x_gpu_a = gpu.upload_f32(x_ref_flat);
+        let mut x_gpu_b = gpu.alloc_buffer((ref_prefix_len * DIM * 4) as u64);
+
+        for layer_idx in 0..N_LAYERS {
+            prefill_slow_layer_gpu_metal(
+                &gpu,
+                &x_gpu_a,
+                &x_gpu_b,
+                &gpu_layers[layer_idx],
+                &prefill_scratch,
+                &mut slow_kv_caches[layer_idx],
+                &ref_freqs_gpu,
+                ref_prefix_len as u32,
+                layer_idx,
+            );
+            std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
+        }
+        let x_ref_out_flat = gpu.read_f32(&x_gpu_a, ref_prefix_len * DIM);
+        let _x_ref_out = Array2::from_shape_vec((ref_prefix_len, DIM), x_ref_out_flat)
+            .expect("reshape ref prefill output");
+        let ref_prefill_ms = ref_prefill_start.elapsed().as_secs_f64() * 1000.0;
+        println!("  Reference prefill (GPU): {:.0}ms ({} tokens, once)", ref_prefill_ms, ref_prefix_len);
+
+        let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
+        println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, ref_prefix_len);
+
+        // Build breath prefix
+        let breath_ref_text_str = if config.prosody_prefix.is_empty() {
+            "[quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
+        } else {
+            format!("{} [quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
+        };
+        let breath_ref_tokens = tokenizer.encode(&breath_ref_text_str);
+        let mut breath_prefix_row0: Vec<i64> = Vec::new();
+        breath_prefix_row0.push(tokenizer.interleave_id as i64);
+        for &t in &speaker_tokens { breath_prefix_row0.push(t as i64); }
+        for &t in &breath_ref_tokens { breath_prefix_row0.push(t as i64); }
+        let breath_vq_start = breath_prefix_row0.len();
+        for t in 0..ref_t_len {
+            breath_prefix_row0.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
+        }
+        breath_prefix_row0.push(tokenizer.im_end_id as i64);
+        for &t in &speaker_tokens { breath_prefix_row0.push(t as i64); }
+        let breath_prefix_len = breath_prefix_row0.len();
+
+        let mut breath_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; breath_prefix_len]; NUM_CODEBOOKS + 1];
+        for t in 0..breath_prefix_len { breath_prefix_multi[0][t] = breath_prefix_row0[t]; }
+        for cb in 0..NUM_CODEBOOKS {
+            for t_offset in 0..ref_t_len {
+                let pos = breath_vq_start + t_offset;
+                breath_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
+            }
+        }
+
+        let mut x_breath = Array2::<f32>::zeros((breath_prefix_len, DIM));
+        for t in 0..breath_prefix_len {
+            let token_id = breath_prefix_multi[0][t] as usize;
+            for d in 0..DIM { x_breath[[t, d]] = embeddings[[token_id, d]]; }
+            let is_semantic = token_id >= tokenizer.semantic_begin_id
+                && token_id <= (tokenizer.semantic_begin_id + 4095);
+            if is_semantic {
+                let mut vq_sum = vec![0.0f32; DIM];
+                for cb in 0..NUM_CODEBOOKS {
+                    let cb_token = breath_prefix_multi[cb + 1][t] as usize;
+                    let emb_row = cb * CODEBOOK_SIZE + cb_token;
+                    for d in 0..DIM { vq_sum[d] += codebook_embeddings_2d[[emb_row, d]]; }
+                }
+                for d in 0..DIM { x_breath[[t, d]] = (x_breath[[t, d]] + vq_sum[d]) * scale_factor; }
+            }
+        }
+
+        for cache in slow_kv_caches.iter_mut() { cache.len = 0; }
+        let breath_freqs: Vec<f32> = freqs_cis
+            .slice(s![0..breath_prefix_len, .., ..])
+            .iter().cloned().collect();
+        let breath_freqs_gpu = gpu.upload_f32(&breath_freqs);
+        let x_breath_flat = x_breath.as_slice().unwrap();
+        let mut x_gpu_a = gpu.upload_f32(x_breath_flat);
+        let mut x_gpu_b = gpu.alloc_buffer((breath_prefix_len * DIM * 4) as u64);
+        for layer_idx in 0..N_LAYERS {
+            prefill_slow_layer_gpu_metal(
+                &gpu, &x_gpu_a, &x_gpu_b, &gpu_layers[layer_idx], &prefill_scratch,
+                &mut slow_kv_caches[layer_idx], &breath_freqs_gpu,
+                breath_prefix_len as u32, layer_idx,
+            );
+            std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
+        }
+        let kv_snapshot_breath = snapshot_kv_caches(&slow_kv_caches);
+        let breath_prefix_len_effective = breath_prefix_len;
+        println!("  Breath prefix: {} tokens, KV snapshot taken", breath_prefix_len);
+
+        (kv_snapshot, kv_snapshot_breath, breath_prefix_len_effective)
+    };
 
     let effective_prefix_len = ref_prefix_len;
-
-    let kv_snapshot = snapshot_kv_caches(&slow_kv_caches);
-    println!("  KV snapshot taken ({} layers, {} positions each)", N_LAYERS, effective_prefix_len);
-
-    // Build breath prefix for chunk 0
-    let breath_ref_text_str = if config.prosody_prefix.is_empty() {
-        "[quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
-    } else {
-        format!("{} [quick breath] After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
-    };
-    let breath_ref_tokens = tokenizer.encode(&breath_ref_text_str);
-    let mut breath_prefix_row0: Vec<i64> = Vec::new();
-    breath_prefix_row0.push(tokenizer.interleave_id as i64);
-    for &t in &speaker_tokens { breath_prefix_row0.push(t as i64); }
-    for &t in &breath_ref_tokens { breath_prefix_row0.push(t as i64); }
-    let breath_vq_start = breath_prefix_row0.len();
-    for t in 0..ref_t_len {
-        breath_prefix_row0.push(ref_codes_raw[0 * ref_t_len + t] + SEMANTIC_BEGIN_ID);
-    }
-    breath_prefix_row0.push(tokenizer.im_end_id as i64);
-    for &t in &speaker_tokens { breath_prefix_row0.push(t as i64); }
-    let breath_prefix_len = breath_prefix_row0.len();
-
-    let mut breath_prefix_multi: Vec<Vec<i64>> = vec![vec![0i64; breath_prefix_len]; NUM_CODEBOOKS + 1];
-    for t in 0..breath_prefix_len { breath_prefix_multi[0][t] = breath_prefix_row0[t]; }
-    for cb in 0..NUM_CODEBOOKS {
-        for t_offset in 0..ref_t_len {
-            let pos = breath_vq_start + t_offset;
-            breath_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
-        }
-    }
-
-    let mut x_breath = Array2::<f32>::zeros((breath_prefix_len, DIM));
-    for t in 0..breath_prefix_len {
-        let token_id = breath_prefix_multi[0][t] as usize;
-        for d in 0..DIM { x_breath[[t, d]] = embeddings[[token_id, d]]; }
-        let is_semantic = token_id >= tokenizer.semantic_begin_id
-            && token_id <= (tokenizer.semantic_begin_id + 4095);
-        if is_semantic {
-            let mut vq_sum = vec![0.0f32; DIM];
-            for cb in 0..NUM_CODEBOOKS {
-                let cb_token = breath_prefix_multi[cb + 1][t] as usize;
-                let emb_row = cb * CODEBOOK_SIZE + cb_token;
-                for d in 0..DIM { vq_sum[d] += codebook_embeddings_2d[[emb_row, d]]; }
-            }
-            for d in 0..DIM { x_breath[[t, d]] = (x_breath[[t, d]] + vq_sum[d]) * scale_factor; }
-        }
-    }
-
-    for cache in slow_kv_caches.iter_mut() { cache.len = 0; }
-    let breath_freqs: Vec<f32> = freqs_cis
-        .slice(s![0..breath_prefix_len, .., ..])
-        .iter().cloned().collect();
-    let breath_freqs_gpu = gpu.upload_f32(&breath_freqs);
-    let x_breath_flat = x_breath.as_slice().unwrap();
-    let mut x_gpu_a = gpu.upload_f32(x_breath_flat);
-    let mut x_gpu_b = gpu.alloc_buffer((breath_prefix_len * DIM * 4) as u64);
-    for layer_idx in 0..N_LAYERS {
-        prefill_slow_layer_gpu_metal(
-            &gpu, &x_gpu_a, &x_gpu_b, &gpu_layers[layer_idx], &prefill_scratch,
-            &mut slow_kv_caches[layer_idx], &breath_freqs_gpu,
-            breath_prefix_len as u32, layer_idx,
-        );
-        std::mem::swap(&mut x_gpu_a, &mut x_gpu_b);
-    }
-    let kv_snapshot_breath = snapshot_kv_caches(&slow_kv_caches);
-    let breath_prefix_len_effective = breath_prefix_len;
-    println!("  Breath prefix: {} tokens, KV snapshot taken", breath_prefix_len);
 
     // ========== SETUP AUDIO PLAYBACK ==========
     println!("\nSetting up audio playback...");
@@ -13854,6 +14195,7 @@ fn main() {
     let mut prosody_prefix: String = "[steady, measured]".to_string();
     let mut draft_layers: usize = 0;
     let mut num_codebooks_override: usize = 0; // 0 = use default (10)
+    let mut ref_cache: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -13917,13 +14259,17 @@ fn main() {
                 i += 1;
                 num_codebooks_override = args[i].parse().expect("bad --num-codebooks");
             }
+            "--ref-cache" => {
+                i += 1;
+                ref_cache = Some(PathBuf::from(&args[i]));
+            }
             _ => {
                 eprintln!("Unknown arg: {}", args[i]);
                 eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate|stream]");
                 eprintln!("       [--text TEXT] [--output FILE] [--reference-codes FILE]");
                 eprintln!("       [--checkpoint-dir DIR] [--max-tokens N] [--temperature F]");
                 eprintln!("       [--top-k N] [--top-p F] [--seed N] [--dump-chunks]");
-                eprintln!("       [--prosody-prefix TEXT]");
+                eprintln!("       [--prosody-prefix TEXT] [--ref-cache FILE]");
                 std::process::exit(1);
             }
         }
@@ -13957,6 +14303,7 @@ fn main() {
                 prosody_prefix: prosody_prefix.clone(),
                 draft_layers,
                 num_codebooks_override,
+                ref_cache: ref_cache.clone(),
             };
             run_generate(&config);
         }
@@ -13976,6 +14323,7 @@ fn main() {
                 prosody_prefix: prosody_prefix.clone(),
                 draft_layers,
                 num_codebooks_override,
+                ref_cache,
             };
             run_stream(&config);
         }
