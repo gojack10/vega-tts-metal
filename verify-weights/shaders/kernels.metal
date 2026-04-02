@@ -580,6 +580,182 @@ kernel void bf16_matvec_no_smem(
 }
 
 // =====================================================================
+// bf16_matvec_batch2: Batched matvec for B=2
+//
+// Reads W[M, K] weights ONCE, multiplies by TWO input vectors.
+// x layout: [x0[K], x1[K]] contiguous (total 2*K floats)
+// y layout: [y0[M], y1[M]] contiguous (total 2*M floats)
+//
+// Key insight: weight reads are 99% of bandwidth. Reading weights once
+// for 2 dot products gives ~2x effective throughput.
+// =====================================================================
+kernel void bf16_matvec_batch2(
+    device const ushort *W [[buffer(0)]],   // [M, K] bf16 weights
+    device const float *x [[buffer(1)]],    // [2*K] packed: [x0, x1]
+    device float *y [[buffer(2)]],          // [2*M] packed: [y0, y1]
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    uint rows_per_tg = tg_size / 32;
+    uint row = tg_id * rows_per_tg + simd_gid;
+    if (row >= M) return;
+
+    device const ushort *w_row = W + (uint64_t)row * K;
+    device const float *x1 = x + K;  // second input vector
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    // Main loop: 8 elements per lane per iteration
+    uint k = simd_lid * 8;
+    for (; k + 7 < K; k += 32 * 8) {
+        // Read weights ONCE
+        ushort4 w0 = *(device const ushort4 *)(w_row + k);
+        ushort4 w1 = *(device const ushort4 *)(w_row + k + 4);
+        float wf0 = bf16_to_f32(w0.x), wf1 = bf16_to_f32(w0.y);
+        float wf2 = bf16_to_f32(w0.z), wf3 = bf16_to_f32(w0.w);
+        float wf4 = bf16_to_f32(w1.x), wf5 = bf16_to_f32(w1.y);
+        float wf6 = bf16_to_f32(w1.z), wf7 = bf16_to_f32(w1.w);
+
+        // Batch element 0
+        float4 a0 = *(device const float4 *)(x + k);
+        float4 a1 = *(device const float4 *)(x + k + 4);
+        acc0 += wf0*a0.x + wf1*a0.y + wf2*a0.z + wf3*a0.w
+              + wf4*a1.x + wf5*a1.y + wf6*a1.z + wf7*a1.w;
+
+        // Batch element 1 (same weights, different activations)
+        float4 b0 = *(device const float4 *)(x1 + k);
+        float4 b1 = *(device const float4 *)(x1 + k + 4);
+        acc1 += wf0*b0.x + wf1*b0.y + wf2*b0.z + wf3*b0.w
+              + wf4*b1.x + wf5*b1.y + wf6*b1.z + wf7*b1.w;
+    }
+    // Remainder: 4 elements
+    if (k + 3 < K) {
+        ushort4 w_bits = *(device const ushort4 *)(w_row + k);
+        float wf0 = bf16_to_f32(w_bits.x), wf1 = bf16_to_f32(w_bits.y);
+        float wf2 = bf16_to_f32(w_bits.z), wf3 = bf16_to_f32(w_bits.w);
+        float4 a = *(device const float4 *)(x + k);
+        float4 b = *(device const float4 *)(x1 + k);
+        acc0 += wf0*a.x + wf1*a.y + wf2*a.z + wf3*a.w;
+        acc1 += wf0*b.x + wf1*b.y + wf2*b.z + wf3*b.w;
+        k += 4;
+    }
+    for (; k < K; k += 32) {
+        if (k < K) {
+            float w = bf16_to_f32(w_row[k]);
+            acc0 += w * x[k];
+            acc1 += w * x1[k];
+        }
+    }
+
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (simd_lid == 0) {
+        y[row] = acc0;
+        y[M + row] = acc1;
+    }
+}
+
+// =====================================================================
+// bf16_matvec_batch3: Batched matvec for B=3
+//
+// Reads W[M, K] weights ONCE, multiplies by THREE input vectors.
+// x layout: [x0[K], x1[K], x2[K]] contiguous (total 3*K floats)
+// y layout: [y0[M], y1[M], y2[M]] contiguous (total 3*M floats)
+//
+// Key insight: weight reads are 99% of bandwidth. Reading weights once
+// for 3 dot products gives ~3x effective throughput.
+// Register pressure: 3 accumulators + 8 weights + 24 x values = 35 regs/lane.
+// =====================================================================
+kernel void bf16_matvec_batch3(
+    device const ushort *W [[buffer(0)]],   // [M, K] bf16 weights
+    device const float *x [[buffer(1)]],    // [3*K] packed: [x0, x1, x2]
+    device float *y [[buffer(2)]],          // [3*M] packed: [y0, y1, y2]
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    uint rows_per_tg = tg_size / 32;
+    uint row = tg_id * rows_per_tg + simd_gid;
+    if (row >= M) return;
+
+    device const ushort *w_row = W + (uint64_t)row * K;
+    device const float *x1 = x + K;   // second input vector
+    device const float *x2 = x + 2*K; // third input vector
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+
+    // Main loop: 8 elements per lane per iteration
+    uint k = simd_lid * 8;
+    for (; k + 7 < K; k += 32 * 8) {
+        // Read weights ONCE
+        ushort4 w0 = *(device const ushort4 *)(w_row + k);
+        ushort4 w1 = *(device const ushort4 *)(w_row + k + 4);
+        float wf0 = bf16_to_f32(w0.x), wf1 = bf16_to_f32(w0.y);
+        float wf2 = bf16_to_f32(w0.z), wf3 = bf16_to_f32(w0.w);
+        float wf4 = bf16_to_f32(w1.x), wf5 = bf16_to_f32(w1.y);
+        float wf6 = bf16_to_f32(w1.z), wf7 = bf16_to_f32(w1.w);
+
+        // Batch element 0
+        float4 a0 = *(device const float4 *)(x + k);
+        float4 a1 = *(device const float4 *)(x + k + 4);
+        acc0 += wf0*a0.x + wf1*a0.y + wf2*a0.z + wf3*a0.w
+              + wf4*a1.x + wf5*a1.y + wf6*a1.z + wf7*a1.w;
+
+        // Batch element 1 (same weights, different activations)
+        float4 b0 = *(device const float4 *)(x1 + k);
+        float4 b1 = *(device const float4 *)(x1 + k + 4);
+        acc1 += wf0*b0.x + wf1*b0.y + wf2*b0.z + wf3*b0.w
+              + wf4*b1.x + wf5*b1.y + wf6*b1.z + wf7*b1.w;
+
+        // Batch element 2 (same weights, different activations)
+        float4 c0 = *(device const float4 *)(x2 + k);
+        float4 c1 = *(device const float4 *)(x2 + k + 4);
+        acc2 += wf0*c0.x + wf1*c0.y + wf2*c0.z + wf3*c0.w
+              + wf4*c1.x + wf5*c1.y + wf6*c1.z + wf7*c1.w;
+    }
+    // Remainder: 4 elements
+    if (k + 3 < K) {
+        ushort4 w_bits = *(device const ushort4 *)(w_row + k);
+        float wf0 = bf16_to_f32(w_bits.x), wf1 = bf16_to_f32(w_bits.y);
+        float wf2 = bf16_to_f32(w_bits.z), wf3 = bf16_to_f32(w_bits.w);
+        float4 a = *(device const float4 *)(x + k);
+        float4 b = *(device const float4 *)(x1 + k);
+        float4 c = *(device const float4 *)(x2 + k);
+        acc0 += wf0*a.x + wf1*a.y + wf2*a.z + wf3*a.w;
+        acc1 += wf0*b.x + wf1*b.y + wf2*b.z + wf3*b.w;
+        acc2 += wf0*c.x + wf1*c.y + wf2*c.z + wf3*c.w;
+        k += 4;
+    }
+    for (; k < K; k += 32) {
+        if (k < K) {
+            float w = bf16_to_f32(w_row[k]);
+            acc0 += w * x[k];
+            acc1 += w * x1[k];
+            acc2 += w * x2[k];
+        }
+    }
+
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    acc2 = simd_sum(acc2);
+    if (simd_lid == 0) {
+        y[row] = acc0;
+        y[M + row] = acc1;
+        y[2*M + row] = acc2;
+    }
+}
+
+// =====================================================================
 // bf16_gemm: C[M, N] = A[M, K] × B^T[N, K]
 //
 // A: [M, K] f32 activations, row-major
