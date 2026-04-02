@@ -11969,6 +11969,10 @@ fn run_generate(config: &GenerateConfig) {
     let slow_batch3_scratch = SlowDecodeScratchBatch3::new(&gpu);
     let fast_batch2_scratch = FastDecodeScratchBatch::new(&gpu);
     let fast_batch3_scratch = FastDecodeScratchBatch3::new(&gpu);
+    // Batched logits scratch: pack hidden states, run rms_norm + matvec in one cmd buffer
+    let logits_h_packed_buf = gpu.alloc_buffer((3 * DIM * std::mem::size_of::<f32>()) as u64);
+    let logits_normed_buf = gpu.alloc_buffer((3 * DIM * std::mem::size_of::<f32>()) as u64);
+    let logits_packed_buf = gpu.alloc_buffer((3 * VOCAB_SIZE * std::mem::size_of::<f32>()) as u64);
     let fast_freqs_cis = precompute_freqs_cis(NUM_CODEBOOKS, FAST_HEAD_DIM, ROPE_BASE);
     let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
     let speaker_tokens = tokenizer.encode("<|speaker:0|>");
@@ -12652,7 +12656,6 @@ fn run_generate(config: &GenerateConfig) {
                 }
                 _ => unreachable!(),
             }
-
             // Step 3: Store codebook results and update prev_tokens_2d for batched elements
             for &elem in &active_elems {
                 let cb = &step_codebook_indices[elem];
@@ -12759,14 +12762,69 @@ fn run_generate(config: &GenerateConfig) {
                 _ => unreachable!(),
             }
 
-            // Step 6: Compute next logits for each active element
-            for &elem in &active_elems {
-                let h_buf = gpu.upload_f32(&elem_last_hidden[elem]);
-                let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
-                gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
-                let h_normed = gpu.read_f32(&normed_buf, DIM);
-                elem_current_logits[elem] = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
-                elem_current_pos[elem] += 1;
+            // Step 6: Compute next logits — batched by active count
+            match active_count {
+                3 => {
+                    // Pack 3 hidden states into pre-allocated buffer
+                    {
+                        let dst = logits_h_packed_buf.contents() as *mut f32;
+                        unsafe {
+                            let h0 = &elem_last_hidden[active_elems[0]];
+                            let h1 = &elem_last_hidden[active_elems[1]];
+                            let h2 = &elem_last_hidden[active_elems[2]];
+                            std::ptr::copy_nonoverlapping(h0.as_ptr(), dst, DIM);
+                            std::ptr::copy_nonoverlapping(h1.as_ptr(), dst.add(DIM), DIM);
+                            std::ptr::copy_nonoverlapping(h2.as_ptr(), dst.add(2 * DIM), DIM);
+                        }
+                    }
+                    // Single command buffer: rms_norm(3 rows) + matvec_batch3
+                    let cmd = gpu.queue.new_command_buffer();
+                    gpu.encode_rms_norm(cmd, &logits_h_packed_buf, &norm_w_buf, &logits_normed_buf, 3, DIM as u32, NORM_EPS);
+                    gpu.encode_matvec_batch3(cmd, &output_w_buf, &logits_normed_buf, &logits_packed_buf, VOCAB_SIZE as u32, DIM as u32);
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    // Unpack logits
+                    let packed = gpu.read_f32(&logits_packed_buf, 3 * VOCAB_SIZE);
+                    elem_current_logits[active_elems[0]] = packed[..VOCAB_SIZE].to_vec();
+                    elem_current_logits[active_elems[1]] = packed[VOCAB_SIZE..2 * VOCAB_SIZE].to_vec();
+                    elem_current_logits[active_elems[2]] = packed[2 * VOCAB_SIZE..].to_vec();
+                    for &elem in &active_elems {
+                        elem_current_pos[elem] += 1;
+                    }
+                }
+                2 => {
+                    // Pack 2 hidden states
+                    {
+                        let dst = logits_h_packed_buf.contents() as *mut f32;
+                        unsafe {
+                            let h0 = &elem_last_hidden[active_elems[0]];
+                            let h1 = &elem_last_hidden[active_elems[1]];
+                            std::ptr::copy_nonoverlapping(h0.as_ptr(), dst, DIM);
+                            std::ptr::copy_nonoverlapping(h1.as_ptr(), dst.add(DIM), DIM);
+                        }
+                    }
+                    let cmd = gpu.queue.new_command_buffer();
+                    gpu.encode_rms_norm(cmd, &logits_h_packed_buf, &norm_w_buf, &logits_normed_buf, 2, DIM as u32, NORM_EPS);
+                    gpu.encode_matvec_batch2(cmd, &output_w_buf, &logits_normed_buf, &logits_packed_buf, VOCAB_SIZE as u32, DIM as u32);
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    let packed = gpu.read_f32(&logits_packed_buf, 2 * VOCAB_SIZE);
+                    elem_current_logits[active_elems[0]] = packed[..VOCAB_SIZE].to_vec();
+                    elem_current_logits[active_elems[1]] = packed[VOCAB_SIZE..].to_vec();
+                    for &elem in &active_elems {
+                        elem_current_pos[elem] += 1;
+                    }
+                }
+                1 => {
+                    let elem = active_elems[0];
+                    let h_buf = gpu.upload_f32(&elem_last_hidden[elem]);
+                    let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
+                    gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
+                    let h_normed = gpu.read_f32(&normed_buf, DIM);
+                    elem_current_logits[elem] = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+                    elem_current_pos[elem] += 1;
+                }
+                _ => unreachable!(),
             }
         }
 
