@@ -12450,9 +12450,9 @@ fn run_generate(config: &GenerateConfig) {
         let mut elem_finished: Vec<bool> = Vec::new();
         let mut elem_text_len: Vec<usize> = Vec::new();
         let mut elem_effective_max: Vec<usize> = Vec::new();
+        let mut elem_min_tokens: Vec<usize> = Vec::new();
         let mut elem_restore_prefill_ms: Vec<f64> = Vec::new();
         const MAX_REPEAT: usize = 20;
-        const MIN_TOKENS: usize = 10;
 
         let _triplet_start_time = Instant::now();
 
@@ -12483,10 +12483,15 @@ fn run_generate(config: &GenerateConfig) {
             // Encode and prefill text tokens
             let text_tokens = tokenizer.encode(chunk_text);
             let text_len = text_tokens.len();
+            // Debug: show text token IDs
+            println!("  [DEBUG-TOKENS] chunk {}: {} text tokens, ids: {:?}", chunk_idx + 1, text_len, &text_tokens);
             elem_text_len.push(text_len);
 
             let chunk_max_tokens = (chunk_text.len() as f64 * 4.0).max(50.0) as usize;
             elem_effective_max.push(chunk_max_tokens.min(config.max_tokens));
+            // Suppress <im_end> until enough tokens to cover the text (~1.2 tokens/char).
+            let min_toks = (chunk_text.len() as f64 * 1.2).max(10.0) as usize;
+            elem_min_tokens.push(min_toks);
 
             let mut x_text = Array2::<f32>::zeros((text_len, DIM));
             for (t, &token_id) in text_tokens.iter().enumerate() {
@@ -12574,7 +12579,7 @@ fn run_generate(config: &GenerateConfig) {
                 }
 
                 let logits = &mut elem_current_logits[elem];
-                if step < MIN_TOKENS {
+                if step < elem_min_tokens[elem] {
                     logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
                 }
 
@@ -12587,6 +12592,17 @@ fn run_generate(config: &GenerateConfig) {
                 );
                 elem_prev_tokens_2d[elem][0].push(semantic_token);
                 step_semantic_tokens[elem] = semantic_token;
+
+                // DEBUG: print every token with repeat indicator
+                {
+                    let is_repeat = semantic_token == elem_last_semantic[elem] && step > 0;
+                    let is_sem = semantic_token >= tokenizer.semantic_begin_id
+                        && semantic_token <= tokenizer.semantic_begin_id + 4095;
+                    println!("  [B{}] chunk={} step={}: tok={} {}{}",
+                        elem, chunk_indices[elem] + 1, step, semantic_token,
+                        if is_sem { "SEM" } else { "non-sem" },
+                        if is_repeat { " REPEAT" } else { "" });
+                }
 
                 if semantic_token == tokenizer.im_end_id {
                     println!("  [B{}] Chunk {} step {}: <im_end>. {} tokens generated.",
@@ -12910,6 +12926,24 @@ fn run_generate(config: &GenerateConfig) {
             let semantic_token_ids: Vec<usize> = elem_prev_tokens_2d[elem][0].clone();
             let im_end_step = semantic_token_ids.len();
 
+            // DEBUG: unique vs repeated token summary
+            {
+                let mut unique_count = 0usize;
+                let mut repeat_count = 0usize;
+                let mut prev_tok: Option<usize> = None;
+                for &tok in &semantic_token_ids {
+                    if Some(tok) == prev_tok {
+                        repeat_count += 1;
+                    } else {
+                        unique_count += 1;
+                    }
+                    prev_tok = Some(tok);
+                }
+                let distinct: std::collections::HashSet<usize> = semantic_token_ids.iter().copied().collect();
+                println!("  [DEBUG] Chunk {} token stats: {} total, {} unique-transitions, {} consecutive-repeats, {} distinct IDs",
+                    chunk_idx + 1, semantic_token_ids.len(), unique_count, repeat_count, distinct.len());
+            }
+
             if config.dump_chunks {
                 chunk_stats_list.push(ChunkStats {
                     chunk_idx,
@@ -12955,13 +12989,32 @@ fn run_generate(config: &GenerateConfig) {
             println!("  [Pipeline] Spawning background DAC for chunk {}...", chunk_idx + 1);
             let dump_dir_clone = dump_dir.clone();
             let do_dump = config.dump_chunks;
+            let dac_chunk_idx = chunk_idx; // capture for debug prints
+            let dac_num_steps = elem_chunk_codes[elem].len(); // codebook steps fed to DAC
             let handle = std::thread::spawn(move || {
                 let audio = dac_decode_gpu_f16(&final_codes, &codec_clone, &gpu_clone, true);
                 let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
+
+                // DEBUG: DAC output analysis
+                {
+                    let peak_abs = audio.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+                    let trailing_near_zero = audio.iter().rev().take_while(|&&s| s.abs() < 0.001).count();
+                    println!("  [DEBUG-DAC] Chunk {} => {} codebook steps -> {} samples ({:.2}s) | peak={:.4} | trailing_silent={} ({:.2}s)",
+                        dac_chunk_idx + 1, dac_num_steps, audio.len(),
+                        audio.len() as f64 / 44100.0,
+                        peak_abs, trailing_near_zero,
+                        trailing_near_zero as f64 / 44100.0);
+                }
+
                 if do_dump {
-                    let chunk_wav_path = dump_dir_clone.join(format!("chunk_{:02}.wav", chunk_idx));
+                    let chunk_wav_path = dump_dir_clone.join(format!("chunk_{:02}.wav", dac_chunk_idx));
                     write_wav(&chunk_wav_path, &audio, 44100);
-                    println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
+                    // DEBUG: print WAV file size
+                    if let Ok(meta) = std::fs::metadata(&chunk_wav_path) {
+                        println!("  [dump-chunks] Wrote {} ({} bytes)", chunk_wav_path.display(), meta.len());
+                    } else {
+                        println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
+                    }
                 }
                 (audio, dac_ms)
             });
@@ -12989,15 +13042,23 @@ fn run_generate(config: &GenerateConfig) {
     }
 
     // Assemble all_audio in ORIGINAL chunk order (not sorted decode order)
+    println!("\n  [DEBUG-ASSEMBLY] Assembling {} chunks into final audio:", chunks.len());
     for ci in 0..chunks.len() {
         if let Some(audio) = chunk_audio_results[ci].take() {
+            let peak_abs = audio.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            println!("  [DEBUG-ASSEMBLY] Chunk {}: {} samples ({:.2}s), peak={:.4}, all_audio before={} after={}",
+                ci + 1, audio.len(), audio.len() as f64 / 44100.0, peak_abs,
+                all_audio.len(), all_audio.len() + audio.len() + if ci > 0 { (0.1 * 44100.0) as usize } else { 0 });
             if ci > 0 && !all_audio.is_empty() {
                 let silence_samples = (0.1 * 44100.0) as usize;
                 all_audio.extend(std::iter::repeat(0.0f32).take(silence_samples));
             }
             all_audio.extend(&audio);
+        } else {
+            println!("  [DEBUG-ASSEMBLY] Chunk {}: NONE (no audio produced)", ci + 1);
         }
     }
+    println!("  [DEBUG-ASSEMBLY] Final audio: {} samples ({:.2}s)", all_audio.len(), all_audio.len() as f64 / 44100.0);
 
     // dump-chunks: no separate final DAC collection needed (all collected above)
     if config.dump_chunks {
@@ -13716,7 +13777,7 @@ fn run_stream(config: &GenerateConfig) {
         let mut last_semantic: usize = 0;
         let mut repeat_count: usize = 0;
         const MAX_REPEAT: usize = 20;
-        const MIN_TOKENS: usize = 10;
+        let min_tokens = (chunk_text_str.len() as f64 * 1.2).max(10.0) as usize;
         let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
         let chunk_max_tokens = (chunk_text_str.len() as f64 * 1.5).max(50.0) as usize;
@@ -13725,7 +13786,7 @@ fn run_stream(config: &GenerateConfig) {
         let gen_start = Instant::now();
         let mut reached_end = false;
         for step in 0..effective_max {
-            if step < MIN_TOKENS {
+            if step < min_tokens {
                 current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
             }
 
