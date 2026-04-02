@@ -1021,3 +1021,362 @@ kernel void f32_gemm(
         }
     }
 }
+
+// =====================================================================
+// f16_gemm: C[M, N] = A[M, K] x B^T[N, K]   (all half precision I/O)
+//
+// Same tiling as f32_gemm but A, B, C are all half (fp16).
+// Accumulation in f32 via simdgroup_float8x8.
+// Used for GPU-resident DAC decoder convolutions.
+//
+// Dispatch: ceil(N/64) x ceil(M/64) threadgroups, 128 threads per group.
+// =====================================================================
+kernel void f16_gemm(
+    device const half *A [[buffer(0)]],      // [M, K] f16 activations
+    device const half *B [[buffer(1)]],      // [N, K] f16 weights (transposed)
+    device half *C [[buffer(2)]],            // [M, N] f16 output
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    constant uint &N [[buffer(5)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint thread_idx [[thread_index_in_threadgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 64;
+    constexpr uint BN = 64;
+    constexpr uint BK = 16;
+    constexpr uint WM = 2;
+    constexpr uint WN = 2;
+    constexpr uint TM = BM / (8 * WM);  // 4
+    constexpr uint TN = BN / (8 * WN);  // 4
+
+    uint tg_row = tg_id.y * BM;
+    uint tg_col = tg_id.x * BN;
+    uint wm = simd_group_id / WN;
+    uint wn = simd_group_id % WN;
+
+    threadgroup half As[BM * BK];
+    threadgroup half Bs[BN * BK];
+
+    simdgroup_float8x8 acc[TM][TN];
+    for (uint i = 0; i < TM; i++)
+        for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0);
+
+    uint num_k_tiles = (K + BK - 1) / BK;
+
+    for (uint kt = 0; kt < num_k_tiles; kt++) {
+        uint k_base = kt * BK;
+
+        // Load A tile (f16 input → half shared memory, no conversion)
+        {
+            constexpr uint BK4 = BK / 4;
+            for (uint vec_idx = thread_idx; vec_idx < BM * BK4; vec_idx += 128) {
+                uint row = vec_idx / BK4;
+                uint col = (vec_idx % BK4) * 4;
+                uint global_row = tg_row + row;
+                uint global_col = k_base + col;
+                uint base = row * BK + col;
+                if (global_row < M && global_col + 3 < K) {
+                    half4 v = *(device const half4*)(A + (uint64_t)global_row * K + global_col);
+                    As[base]     = v.x;
+                    As[base + 1] = v.y;
+                    As[base + 2] = v.z;
+                    As[base + 3] = v.w;
+                } else {
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < M && global_col + i < K)
+                            As[base + i] = A[(uint64_t)global_row * K + global_col + i];
+                        else
+                            As[base + i] = half(0.0f);
+                    }
+                }
+            }
+        }
+
+        // Load B tile (f16 input → half shared memory, no conversion)
+        {
+            constexpr uint BK4 = BK / 4;
+            for (uint vec_idx = thread_idx; vec_idx < BN * BK4; vec_idx += 128) {
+                uint row = vec_idx / BK4;
+                uint col = (vec_idx % BK4) * 4;
+                uint global_row = tg_col + row;
+                uint global_col = k_base + col;
+                uint base = row * BK + col;
+                if (global_row < N && global_col + 3 < K) {
+                    half4 v = *(device const half4*)(B + (uint64_t)global_row * K + global_col);
+                    Bs[base]     = v.x;
+                    Bs[base + 1] = v.y;
+                    Bs[base + 2] = v.z;
+                    Bs[base + 3] = v.w;
+                } else {
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < N && global_col + i < K)
+                            Bs[base + i] = B[(uint64_t)global_row * K + global_col + i];
+                        else
+                            Bs[base + i] = half(0.0f);
+                    }
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sm_row_base = wm * (BM / WM);
+        uint sm_col_base = wn * (BN / WN);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_half8x8 a_tile[TM];
+            for (uint i = 0; i < TM; i++)
+                simdgroup_load(a_tile[i], As + (sm_row_base + i * 8) * BK + kk, BK);
+            simdgroup_half8x8 b_tile[TN];
+            for (uint j = 0; j < TN; j++)
+                simdgroup_load(b_tile[j], Bs + (sm_col_base + j * 8) * BK + kk, BK, ulong2(0, 0), true);
+            for (uint i = 0; i < TM; i++)
+                for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a_tile[i], b_tile[j], acc[i][j]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Write results as f16
+    // Use simdgroup_store to shared memory scratch, then copy to global.
+    // Avoids thread_elements() lane mapping issues across GPU families.
+    uint out_row_base = tg_row + wm * (BM / WM);
+    uint out_col_base = tg_col + wn * (BN / WN);
+
+    threadgroup float *tile_scratch_w = (threadgroup float *)As;
+    threadgroup float *my_scratch_w = tile_scratch_w + simd_group_id * 64;
+
+    for (uint i = 0; i < TM; i++) {
+        for (uint j = 0; j < TN; j++) {
+            uint row = out_row_base + i * 8;
+            uint col = out_col_base + j * 8;
+
+            if (row + 8 <= M && col + 8 <= N) {
+                // Fast path: entire 8x8 tile is within bounds
+                // Store float acc to scratch, then convert to half in global
+                simdgroup_store(acc[i][j], my_scratch_w, 8);
+                uint lr = simd_lane_id / 4;
+                uint lc = (simd_lane_id % 4) * 2;
+                uint gr = row + lr;
+                uint gc = col + lc;
+                C[(uint64_t)gr * N + gc]     = half(my_scratch_w[lr * 8 + lc]);
+                C[(uint64_t)gr * N + gc + 1] = half(my_scratch_w[lr * 8 + lc + 1]);
+            } else {
+                // Edge path: bounds check each element
+                simdgroup_store(acc[i][j], my_scratch_w, 8);
+                uint lr = simd_lane_id / 4;
+                uint lc = (simd_lane_id % 4) * 2;
+                uint gr = row + lr;
+                uint gc = col + lc;
+                if (gr < M && gc < N)       C[(uint64_t)gr * N + gc]       = half(my_scratch_w[lr * 8 + lc]);
+                if (gr < M && gc + 1 < N)   C[(uint64_t)gr * N + gc + 1]   = half(my_scratch_w[lr * 8 + lc + 1]);
+            }
+        }
+    }
+}
+
+// =====================================================================
+// f16 helper kernels for GPU-resident DAC decoder
+// =====================================================================
+
+// Snake activation: y = x + sin²(αx) / (α + ε)
+// f16 I/O, f32 compute for trig accuracy.
+kernel void f16_snake_activation(
+    device const half *x [[buffer(0)]],
+    device const half *alpha [[buffer(1)]],
+    device half *y [[buffer(2)]],
+    constant uint &channels [[buffer(3)]],
+    constant uint &length [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint total = channels * length;
+    if (tid >= total) return;
+
+    uint c = tid / length;
+    float a = float(alpha[c]);
+    float inv_a = 1.0f / (a + 1e-9f);
+    float v = float(x[tid]);
+    float s = sin(a * v);
+    y[tid] = half(v + inv_a * s * s);
+}
+
+// Bias add: data[ch, len] += bias[ch]
+kernel void f16_bias_add(
+    device half *data [[buffer(0)]],
+    device const half *bias [[buffer(1)]],
+    constant uint &out_ch [[buffer(2)]],
+    constant uint &length [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint total = out_ch * length;
+    if (tid >= total) return;
+    uint c = tid / length;
+    data[tid] = half(float(data[tid]) + float(bias[c]));
+}
+
+// Residual add: a[i] += b[i]
+kernel void f16_residual_add(
+    device half *a [[buffer(0)]],
+    device const half *b [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= count) return;
+    a[tid] = half(float(a[tid]) + float(b[tid]));
+}
+
+// Tanh with f16 input → f32 output (final audio stage)
+kernel void f16_tanh(
+    device const half *x [[buffer(0)]],
+    device float *y [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= count) return;
+    y[tid] = tanh(float(x[tid]));
+}
+
+// f16 GEMM non-transposed: C[M,N] += A[M,K] @ B[K,stride_b]
+// B rows have stride stride_b (for shifted padded conv input).
+// Accumulates into C — zero C buffer before first call in a series.
+kernel void f16_gemm_nn(
+    device const half *A [[buffer(0)]],
+    device const half *B [[buffer(1)]],
+    device half *C [[buffer(2)]],
+    constant uint &M [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    constant uint &N [[buffer(5)]],
+    constant uint &stride_b [[buffer(6)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint thread_idx [[thread_index_in_threadgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 64;
+    constexpr uint BN = 64;
+    constexpr uint BK = 16;
+    constexpr uint WM = 2;
+    constexpr uint WN = 2;
+    constexpr uint TM = BM / (8 * WM);
+    constexpr uint TN = BN / (8 * WN);
+
+    uint tg_row = tg_id.y * BM;
+    uint tg_col = tg_id.x * BN;
+    uint wm = simd_group_id / WN;
+    uint wn = simd_group_id % WN;
+
+    threadgroup half As[BM * BK];
+    threadgroup half Bs[BK * BN];
+
+    simdgroup_float8x8 acc[TM][TN];
+    for (uint i = 0; i < TM; i++)
+        for (uint j = 0; j < TN; j++)
+            acc[i][j] = simdgroup_float8x8(0);
+
+    uint num_k_tiles = (K + BK - 1) / BK;
+
+    for (uint kt = 0; kt < num_k_tiles; kt++) {
+        uint k_base = kt * BK;
+
+        // Load A tile: A[M, K] -> As[BM, BK]
+        {
+            constexpr uint BK4 = BK / 4;
+            for (uint vec_idx = thread_idx; vec_idx < BM * BK4; vec_idx += 128) {
+                uint row = vec_idx / BK4;
+                uint col = (vec_idx % BK4) * 4;
+                uint global_row = tg_row + row;
+                uint global_col = k_base + col;
+                uint base = row * BK + col;
+                if (global_row < M && global_col + 3 < K) {
+                    half4 v = *(device const half4*)(A + (uint64_t)global_row * K + global_col);
+                    As[base] = v.x; As[base+1] = v.y; As[base+2] = v.z; As[base+3] = v.w;
+                } else {
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < M && global_col + i < K)
+                            As[base + i] = A[(uint64_t)global_row * K + global_col + i];
+                        else
+                            As[base + i] = half(0.0f);
+                    }
+                }
+            }
+        }
+
+        // Load B tile: B[K, stride_b] -> Bs[BK, BN]
+        // B is NON-transposed, rows indexed by K, cols by N, row stride = stride_b
+        {
+            constexpr uint BN4 = BN / 4;
+            for (uint vec_idx = thread_idx; vec_idx < BK * BN4; vec_idx += 128) {
+                uint row = vec_idx / BN4;
+                uint col = (vec_idx % BN4) * 4;
+                uint global_row = k_base + row;
+                uint global_col = tg_col + col;
+                uint base = row * BN + col;
+                if (global_row < K && global_col + 3 < N) {
+                    half4 v = *(device const half4*)(B + (uint64_t)global_row * stride_b + global_col);
+                    Bs[base] = v.x; Bs[base+1] = v.y; Bs[base+2] = v.z; Bs[base+3] = v.w;
+                } else {
+                    for (uint i = 0; i < 4; i++) {
+                        if (global_row < K && global_col + i < N)
+                            Bs[base + i] = B[(uint64_t)global_row * stride_b + global_col + i];
+                        else
+                            Bs[base + i] = half(0.0f);
+                    }
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sm_row_base = wm * (BM / WM);
+        uint sm_col_base = wn * (BN / WN);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_half8x8 a_tile[TM];
+            for (uint i = 0; i < TM; i++)
+                simdgroup_load(a_tile[i], As + (sm_row_base + i * 8) * BK + kk, BK);
+            simdgroup_half8x8 b_tile[TN];
+            for (uint j = 0; j < TN; j++)
+                simdgroup_load(b_tile[j], Bs + kk * BN + (sm_col_base + j * 8), BN);
+            for (uint i = 0; i < TM; i++)
+                for (uint j = 0; j < TN; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], a_tile[i], b_tile[j], acc[i][j]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Write: accumulate into existing C
+    // Use simdgroup_store to threadgroup scratch, then accumulate into global C.
+    // This avoids relying on thread_elements() lane mapping which differs across GPU families.
+    uint out_row_base = tg_row + wm * (BM / WM);
+    uint out_col_base = tg_col + wn * (BN / WN);
+
+    // Reuse As for scratch (BM*BK = 64*16 = 1024 halves >= 4 simdgroups * 64 floats = 256 floats = 1024 bytes)
+    threadgroup float *tile_scratch = (threadgroup float *)As;
+    // Each simdgroup gets 64 floats (8x8) = 256 bytes
+    threadgroup float *my_scratch = tile_scratch + simd_group_id * 64;
+
+    for (uint i = 0; i < TM; i++) {
+        for (uint j = 0; j < TN; j++) {
+            uint row = out_row_base + i * 8;
+            uint col = out_col_base + j * 8;
+
+            // Store 8x8 accumulator to shared memory in row-major order
+            simdgroup_store(acc[i][j], my_scratch, 8);
+
+            // Each of 32 lanes reads 2 elements from scratch and accumulates into C
+            uint lr = simd_lane_id / 4;
+            uint lc = (simd_lane_id % 4) * 2;
+            uint gr = row + lr;
+            uint gc = col + lc;
+            if (gr < M && gc < N)
+                C[(uint64_t)gr * N + gc] = half(float(C[(uint64_t)gr * N + gc]) + my_scratch[lr * 8 + lc]);
+            if (gr < M && gc + 1 < N)
+                C[(uint64_t)gr * N + gc + 1] = half(float(C[(uint64_t)gr * N + gc + 1]) + my_scratch[lr * 8 + lc + 1]);
+        }
+    }
+}
