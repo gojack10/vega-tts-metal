@@ -120,6 +120,8 @@ const BUFFER_CHUNKS = 5;
 let pendingBuffers = [];
 let playbackStarted = false;
 let genDone = false;
+let decodedBuffers = [];
+let activeSources = [];
 
 function fmt(sec) {
     const m = Math.floor(sec / 60);
@@ -184,12 +186,64 @@ function scheduleBuffer(audioBuf, index) {
     const src = audioCtx.createBufferSource();
     src.buffer = audioBuf;
     src.connect(audioCtx.destination);
-    if (index > 0) nextStartTime += 0.1; // 100ms silence gap
+    if (index > 0) nextStartTime += 0.1;
     const startAt = Math.max(audioCtx.currentTime + 0.02, nextStartTime);
     if (scheduledChunks === 0) playbackOrigin = startAt;
     src.start(startAt);
     nextStartTime = startAt + audioBuf.duration;
     scheduledChunks++;
+    if (decodedBuffers.length <= index) decodedBuffers.push(audioBuf);
+    activeSources.push(src);
+}
+
+function getTotalDuration() {
+    let d = 0;
+    for (let i = 0; i < decodedBuffers.length; i++) {
+        if (i > 0) d += 0.1;
+        d += decodedBuffers[i].duration;
+    }
+    return d;
+}
+
+function stopAllSources() {
+    for (const s of activeSources) { try { s.stop(); } catch(e) {} }
+    activeSources = [];
+}
+
+function seekTo(frac) {
+    if (!audioCtx || decodedBuffers.length === 0) return;
+    const totalDur = getTotalDuration();
+    const target = Math.max(0, Math.min(frac, 1)) * totalDur;
+    stopAllSources();
+
+    let cumTime = 0, startIdx = decodedBuffers.length - 1, offset = 0;
+    for (let i = 0; i < decodedBuffers.length; i++) {
+        const gap = i > 0 ? 0.1 : 0;
+        const chunkStart = cumTime + gap;
+        const chunkEnd = chunkStart + decodedBuffers[i].duration;
+        if (target < chunkEnd) { startIdx = i; offset = Math.max(0, target - chunkStart); break; }
+        cumTime = chunkEnd;
+    }
+
+    const now = audioCtx.currentTime;
+    nextStartTime = now + 0.02;
+    playbackOrigin = nextStartTime - target;
+
+    for (let i = startIdx; i < decodedBuffers.length; i++) {
+        const src = audioCtx.createBufferSource();
+        src.buffer = decodedBuffers[i];
+        src.connect(audioCtx.destination);
+        if (i > startIdx) nextStartTime += 0.1;
+        if (i === startIdx) {
+            src.start(nextStartTime, offset);
+            nextStartTime += decodedBuffers[i].duration - offset;
+        } else {
+            src.start(nextStartTime);
+            nextStartTime += decodedBuffers[i].duration;
+        }
+        activeSources.push(src);
+    }
+    if (isPaused) { audioCtx.resume(); isPaused = false; document.getElementById('pauseBtn').textContent = 'Pause'; }
 }
 
 function flushPending() {
@@ -306,6 +360,8 @@ async function generate() {
     playbackStarted = false;
     pendingBuffers = [];
     genDone = false;
+    decodedBuffers = [];
+    stopAllSources();
     stopScrubberLoop();
 
     if (audioCtx) { try { await audioCtx.close(); } catch(e){} }
@@ -343,6 +399,11 @@ async function generate() {
         startPolling(saved);
     }
 })();
+
+document.getElementById('scrubberTrack').addEventListener('click', function(e) {
+    const rect = this.getBoundingClientRect();
+    seekTo(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)));
+});
 </script>
 </body>
 </html>
@@ -486,12 +547,33 @@ class TTSHandler(BaseHTTPRequestHandler):
             self.send_error(404, "No audio yet")
             return
 
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/wav")
-        self.send_header("Content-Length", str(len(wav)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(wav)
+        total = len(wav)
+        range_hdr = self.headers.get("Range")
+
+        if range_hdr and range_hdr.startswith("bytes="):
+            spec = range_hdr[6:]
+            parts = spec.split("-", 1)
+            start = int(parts[0]) if parts[0] else 0
+            end = int(parts[1]) if parts[1] else total - 1
+            end = min(end, total - 1)
+            length = end - start + 1
+
+            self.send_response(206)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(wav[start:end + 1])
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(wav)
 
     def _json_response(self, code: int, data: dict):
         body = json.dumps(data).encode()
