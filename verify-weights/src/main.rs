@@ -10806,6 +10806,54 @@ fn expand_code_for_speech(text: &str) -> String {
     out
 }
 
+/// In sentences with more than one comma, replace every 2nd comma with a period.
+/// e.g. "so, if i say this, then this, then this, all after this."
+///    → "so, if i say this. then this, then this. all after this."
+fn split_comma_heavy(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut sentence_start = 0;
+    let mut i = 0;
+
+    while i <= chars.len() {
+        let is_end = i == chars.len()
+            || chars[i] == '.' || chars[i] == '!' || chars[i] == '?';
+
+        if is_end {
+            let sentence = &chars[sentence_start..i];
+            let comma_count = sentence.iter().filter(|&&c| c == ',').count();
+
+            if comma_count > 1 {
+                let mut nth = 0;
+                for &c in sentence {
+                    if c == ',' {
+                        if nth % 2 == 1 {
+                            result.push('.');
+                        } else {
+                            result.push(',');
+                        }
+                        nth += 1;
+                    } else {
+                        result.push(c);
+                    }
+                }
+            } else {
+                for &c in sentence {
+                    result.push(c);
+                }
+            }
+
+            if i < chars.len() {
+                result.push(chars[i]);
+            }
+            sentence_start = i + 1;
+        }
+        i += 1;
+    }
+
+    result
+}
+
 fn sanitize_for_speech(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
 
@@ -10881,9 +10929,9 @@ fn sanitize_for_speech(text: &str) -> String {
             }
         }
 
-        let final_trimmed = final_line.trim();
+        let final_trimmed = split_comma_heavy(final_line.trim());
         if !final_trimmed.is_empty() {
-            result.push_str(final_trimmed);
+            result.push_str(&final_trimmed);
             result.push('\n');
         } else {
             result.push('\n');
@@ -14300,7 +14348,7 @@ fn main() {
     let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
     let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
     let mut max_tokens: usize = 5000;
-    let mut temperature: f32 = 0.6;
+    let mut temperature: f32 = 0.75;
     let mut top_k: usize = 0;  // unused, Python has no top-k
     let mut top_p: f32 = 0.7;
     let mut seed: u64 = 42;
