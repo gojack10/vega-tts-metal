@@ -12307,21 +12307,10 @@ fn run_generate(config: &GenerateConfig) {
         println!("\n========== Triplet {}: chunks {:?} of {} (B={}) ==========",
             triplet_group_idx, chunk_indices.iter().map(|ci| ci + 1).collect::<Vec<usize>>(), chunks.len(), batch_size);
 
-        // Collect previous pending DAC before starting new triplet
-        if let Some((prev_idx, handle)) = pending_dac.take() {
-            let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
-            println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
-                prev_idx + 1, dac_ms, chunk_audio.len(),
-                chunk_audio.len() as f64 / 44100.0);
-            if config.dump_chunks {
-                if let Some(stats) = chunk_stats_list.iter_mut().find(|s| s.chunk_idx == prev_idx) {
-                    stats.dac_ms = dac_ms;
-                    stats.audio_samples = chunk_audio.len();
-                    stats.audio_duration_s = chunk_audio.len() as f64 / 44100.0;
-                }
-            }
-            chunk_audio_results[prev_idx] = Some(chunk_audio);
-        }
+        // NOTE: Do NOT collect pending_dac here — let it run concurrently with
+        // restore+prefill+decode. The collection happens in the element finalization
+        // loop (before spawning the next DAC), giving the background DAC the full
+        // triplet window to complete. DAC uses dac_queue, prefill uses gpu.queue.
 
         // Per-element state arrays (indexed 0..batch_size)
         let mut elem_last_hidden: Vec<Vec<f32>> = Vec::new();
