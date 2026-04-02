@@ -12245,7 +12245,7 @@ fn main() {
     let mut reference_codes = PathBuf::from("../data/vega/reference.npy");
     let mut checkpoint_dir = PathBuf::from("../checkpoints/openaudio-s1-mini");
     let mut max_tokens: usize = 5000;
-    let mut temperature: f32 = 0.5;
+    let mut temperature: f32 = 0.6;
     let mut top_k: usize = 0;  // unused, Python has no top-k
     let mut top_p: f32 = 0.7;
     let mut seed: u64 = 42;
