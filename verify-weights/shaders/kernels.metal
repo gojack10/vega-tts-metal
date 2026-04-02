@@ -1556,3 +1556,42 @@ kernel void f16_gemm_nn(
         }
     }
 }
+
+// =============================================================================
+// ConvTranspose1d col2im gather kernel (causal, unpadded)
+// =============================================================================
+// Gather-based col2im for ConvTranspose1d with built-in causal unpadding.
+// gemm_out has shape [out_ch * kernel_size, in_len], reshaped as [out_ch, ks, in_len].
+// output has shape [out_ch, out_len] where out_len = in_len * stride (after causal unpad).
+// For each output position (oc, ot), gathers at most ceil(ks/stride) contributions.
+// When ks = 2*stride (all DAC blocks), exactly 2 contributions per interior position.
+kernel void f16_conv_transpose1d_col2im(
+    device const half *gemm_out [[buffer(0)]],   // [out_ch * ks, in_len]
+    device const half *bias [[buffer(1)]],        // [out_ch]
+    device half *output [[buffer(2)]],            // [out_ch, out_len]
+    constant uint &out_ch [[buffer(3)]],
+    constant uint &kernel_size [[buffer(4)]],
+    constant uint &stride [[buffer(5)]],
+    constant uint &in_len [[buffer(6)]],
+    constant uint &out_len [[buffer(7)]],         // in_len * stride
+    uint2 tid [[thread_position_in_grid]]
+) {
+    uint ot = tid.x;  // output time position
+    uint oc = tid.y;  // output channel
+    if (oc >= out_ch || ot >= out_len) return;
+
+    float sum = float(bias[oc]);
+
+    // Gather from gemm_out: find kernel taps k where (ot - k) % stride == 0
+    uint k_start = ot % stride;
+    for (uint k = k_start; k < kernel_size; k += stride) {
+        if (k > ot) break;  // unsigned-safe: avoid underflow in (ot - k)
+        uint it = (ot - k) / stride;
+        if (it < in_len) {
+            // gemm_out layout: [out_ch, ks, in_len] row-major
+            sum += float(gemm_out[(uint64_t)(oc * kernel_size + k) * in_len + it]);
+        }
+    }
+
+    output[(uint64_t)oc * out_len + ot] = half(sum);
+}

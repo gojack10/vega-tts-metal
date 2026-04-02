@@ -1706,6 +1706,7 @@ struct GpuContext {
     f16_residual_add_pipeline: metal::ComputePipelineState,
     f16_tanh_pipeline: metal::ComputePipelineState,
     f16_gemm_nn_pipeline: metal::ComputePipelineState,
+    f16_ct_col2im_pipeline: metal::ComputePipelineState,
     // Batched matvec (B=2): reads weights once, multiplies by 2 input vectors
     matvec_batch2_pipeline: metal::ComputePipelineState,
     // Batched matvec (B=3): reads weights once, multiplies by 3 input vectors
@@ -1765,6 +1766,7 @@ impl GpuContext {
         let f16_residual_add_pipeline = make_pipeline("f16_residual_add");
         let f16_tanh_pipeline = make_pipeline("f16_tanh");
         let f16_gemm_nn_pipeline = make_pipeline("f16_gemm_nn");
+        let f16_ct_col2im_pipeline = make_pipeline("f16_conv_transpose1d_col2im");
         let matvec_batch2_pipeline = make_pipeline("bf16_matvec_batch2");
         let matvec_batch3_pipeline = make_pipeline("bf16_matvec_batch3");
         let dac_queue = device.new_command_queue();
@@ -1795,6 +1797,7 @@ impl GpuContext {
             f16_residual_add_pipeline,
             f16_tanh_pipeline,
             f16_gemm_nn_pipeline,
+            f16_ct_col2im_pipeline,
             matvec_batch2_pipeline,
             matvec_batch3_pipeline,
             dac_queue,
@@ -2886,6 +2889,39 @@ impl GpuContext {
         enc.dispatch_thread_groups(
             metal::MTLSize::new(tg_x, tg_y, 1),
             metal::MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode ConvTranspose1d col2im gather: output[out_ch, out_len] from gemm_out[out_ch*ks, in_len]
+    fn encode_f16_ct_col2im(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        gemm_out_buf: &metal::Buffer,
+        bias_buf: &metal::Buffer,
+        output_buf: &metal::Buffer,
+        out_ch: u32,
+        kernel_size: u32,
+        stride: u32,
+        in_len: u32,
+        out_len: u32,
+    ) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.f16_ct_col2im_pipeline);
+        enc.set_buffer(0, Some(gemm_out_buf), 0);
+        enc.set_buffer(1, Some(bias_buf), 0);
+        enc.set_buffer(2, Some(output_buf), 0);
+        enc.set_bytes(3, 4, &out_ch as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(4, 4, &kernel_size as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(5, 4, &stride as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(6, 4, &in_len as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(7, 4, &out_len as *const u32 as *const std::ffi::c_void);
+        let tg_size: u64 = 256;
+        let tg_x = (out_len as u64 + tg_size - 1) / tg_size;
+        let tg_y = out_ch as u64;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(tg_x, tg_y, 1),
+            metal::MTLSize::new(tg_size, 1, 1),
         );
         enc.end_encoding();
     }
@@ -11090,17 +11126,47 @@ fn dac_decode_gpu_f16(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext
         let snake_buf = gpu_snake_f16(&dx_buf, &format!("{}.block.0.alpha", prefix),
                                       *in_dim, cur_len);
 
-        // ConvTranspose1d (CPU -- download, compute, re-upload)
-        let snake_f32 = gpu.read_f16_as_f32(&snake_buf, *in_dim * cur_len);
-        let snake_tensor = Tensor3D { data: snake_f32, d0: 1, d1: *in_dim, d2: cur_len };
+        // ConvTranspose1d (GPU -- GEMM + col2im, no CPU round-trip)
         let kernel_size_ct = 2 * stride;
+        let out_len_ct = cur_len * stride;  // effective output after causal unpad
+        let in_ch = *in_dim;
+        let out_ch_ks = *out_dim_b * kernel_size_ct;
+
+        // Load weight [in_ch, out_ch*ks], transpose to [out_ch*ks, in_ch], upload as f16
         let (ct_w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+        let mut ct_w_t = vec![0.0f32; ct_w.len()];
+        for r in 0..in_ch {
+            for c in 0..out_ch_ks {
+                ct_w_t[c * in_ch + r] = ct_w[r * out_ch_ks + c];
+            }
+        }
+        let ct_w_f16: Vec<f16> = Vec::from_f32_slice(&ct_w_t);
+        let w_buf = gpu.upload_f16(&ct_w_f16);
+
+        // Load bias as f16
         let ct_b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
-        let upsampled = causal_conv_transpose1d(&snake_tensor, &ct_w, &ct_b, *in_dim, *out_dim_b, kernel_size_ct, *stride);
+        let ct_b_f16: Vec<f16> = Vec::from_f32_slice(&ct_b);
+        let bias_buf = gpu.upload_f16(&ct_b_f16);
+
+        // GEMM: weight_t[out_ch*ks, in_ch] @ snake[in_ch, in_len] -> gemm_out[out_ch*ks, in_len]
+        let gemm_out_buf = gpu.new_f16_buffer_zeroed(out_ch_ks * cur_len);
+        let ct_out_buf = gpu.device.new_buffer(
+            (*out_dim_b * out_len_ct * 2) as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+
+        let cmd = queue.new_command_buffer();
+        gpu.encode_f16_gemm_nn(cmd, &w_buf, &snake_buf, 0, &gemm_out_buf,
+                               out_ch_ks as u32, in_ch as u32, cur_len as u32, cur_len as u32);
+        gpu.encode_f16_ct_col2im(cmd, &gemm_out_buf, &bias_buf, &ct_out_buf,
+                                  *out_dim_b as u32, kernel_size_ct as u32,
+                                  *stride as u32, cur_len as u32, out_len_ct as u32);
+        cmd.commit();
+        cmd.wait_until_completed();
+
         cur_channels = *out_dim_b;
-        cur_len = upsampled.d2;
-        let up_f16: Vec<f16> = Vec::from_f32_slice(&upsampled.data);
-        dx_buf = gpu.upload_f16(&up_f16);
+        cur_len = out_len_ct;
+        dx_buf = ct_out_buf;
 
         // 3 residual units (dilations 1, 3, 9)
         for (ru_idx, dilation) in [1usize, 3, 9].iter().enumerate() {
