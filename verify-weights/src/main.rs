@@ -12215,6 +12215,9 @@ fn run_generate(config: &GenerateConfig) {
         // All active elements step together. When one finishes, batch size degrades.
         let gen_start = Instant::now();
         let max_steps = *elem_effective_max.iter().max().unwrap();
+        let mut steps_at_b3: usize = 0;
+        let mut steps_at_b2: usize = 0;
+        let mut steps_at_b1: usize = 0;
 
         for step in 0..max_steps {
             // Count active elements
@@ -12439,7 +12442,7 @@ fn run_generate(config: &GenerateConfig) {
             }).collect();
 
             match active_count {
-                3 => {
+                3 => { steps_at_b3 += 1;
                     let (h0, h1, h2) = run_slow_decode_all_layers_gpu_batch3(
                         &gpu,
                         &new_embeddings[active_elems[0]],
@@ -12454,7 +12457,7 @@ fn run_generate(config: &GenerateConfig) {
                     elem_last_hidden[active_elems[1]] = h1;
                     elem_last_hidden[active_elems[2]] = h2;
                 }
-                2 => {
+                2 => { steps_at_b2 += 1;
                     // B=2: sequential single-element decode (batched B=2 was slower due to overhead)
                     for (i, &elem) in active_elems.iter().enumerate() {
                         let kv = match elem {
@@ -12469,7 +12472,7 @@ fn run_generate(config: &GenerateConfig) {
                         );
                     }
                 }
-                1 => {
+                1 => { steps_at_b1 += 1;
                     let elem = active_elems[0];
                     let kv = match elem {
                         0 => &mut slow_kv_caches,
@@ -12497,6 +12500,14 @@ fn run_generate(config: &GenerateConfig) {
         }
 
         let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
+        let total_steps = steps_at_b3 + steps_at_b2 + steps_at_b1;
+        if total_steps > 0 {
+            println!("\n  Batch occupancy: {} steps total — B=3: {} ({:.0}%), B=2: {} ({:.0}%), B=1: {} ({:.0}%)",
+                total_steps,
+                steps_at_b3, 100.0 * steps_at_b3 as f64 / total_steps as f64,
+                steps_at_b2, 100.0 * steps_at_b2 as f64 / total_steps as f64,
+                steps_at_b1, 100.0 * steps_at_b1 as f64 / total_steps as f64);
+        }
 
         // Phase 3: Finalize each element and spawn DAC
         for elem in 0..batch_size {
