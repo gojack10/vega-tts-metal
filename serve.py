@@ -62,36 +62,52 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fish TTS</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 <style>
+:root {
+  --bg-1: #0a0a0a; --bg0: #0f0f0f; --bg1: #151515; --bg2: #1e1e1e; --bg3: #282828;
+  --fg0: #ffffff; --fg1: #d0d0d0; --fg2: #8a8a8a;
+  --accent: #3a3a3a; --focus: #6f6f6f;
+  --urgent: #b85450; --success: #6b9b7a; --info: #5a8cc7;
+  --font-mono: 'JetBrains Mono', monospace;
+  --space-xs: 0.25rem; --space-sm: 0.5rem; --space-md: 1rem; --space-lg: 1.5rem;
+  --shadow-sm: inset 0 1px 0 rgba(255,255,255,0.08), 0 2px 4px rgba(0,0,0,0.5);
+  --shadow-md: inset 0 1px 1px rgba(255,255,255,0.1), 0 4px 8px rgba(0,0,0,0.6);
+  color-scheme: dark;
+}
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: auto; overflow: auto; -webkit-overflow-scrolling: touch; }
-body { font-family: -apple-system, system-ui, sans-serif; background: #1a1a2e; color: #e0e0e0; padding: 16px; padding-bottom: 100px; }
-h1 { font-size: 22px; margin-bottom: 12px; color: #7fdbca; }
-textarea { width: 100%; height: 150px; font-size: 16px; padding: 12px; border-radius: 8px; border: 1px solid #444; background: #16213e; color: #e0e0e0; resize: vertical; -webkit-appearance: none; }
-.btn { width: 100%; padding: 16px; font-size: 18px; font-weight: 600; border: none; border-radius: 8px; margin-top: 12px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-#genBtn { background: #0f3460; color: #7fdbca; }
-#genBtn:disabled { background: #333; color: #666; }
-#pauseBtn { background: #1a1a3e; color: #7fdbca; border: 1px solid #7fdbca; display: none; }
-#status { margin-top: 14px; font-size: 15px; color: #aaa; min-height: 22px; }
-#progressWrap { width: 100%; height: 8px; background: #333; border-radius: 4px; margin-top: 8px; overflow: hidden; display: none; }
-#progressBar { height: 100%; background: #7fdbca; width: 0%; transition: width 0.3s; }
-/* Custom scrubber for live playback */
-#scrubber { display: none; margin-top: 14px; }
-#scrubberTrack { width: 100%; height: 32px; background: #16213e; border-radius: 6px; position: relative; cursor: pointer; }
-#scrubberFill { height: 100%; background: #0f3460; border-radius: 6px; position: absolute; left: 0; top: 0; pointer-events: none; }
-#scrubberBuffered { height: 100%; background: #1a2a4e; border-radius: 6px; position: absolute; left: 0; top: 0; pointer-events: none; }
-#scrubberTime { font-size: 14px; color: #7fdbca; margin-top: 6px; text-align: center; }
-/* Final replay player */
-#replayWrap { margin-top: 16px; display: none; }
-#replayWrap audio { width: 100%; margin-top: 6px; }
-#replayLabel { font-size: 13px; color: #888; }
+body { font-family: var(--font-mono); background: var(--bg0); color: var(--fg1); padding: var(--space-lg); padding-bottom: 100px; }
+h1 { font-size: 1rem; font-weight: 600; margin-bottom: var(--space-md); color: var(--fg0); letter-spacing: 0.05em; text-transform: uppercase; }
+textarea { width: 100%; height: 150px; font-size: 16px; padding: var(--space-sm) var(--space-md); border: 1px solid var(--accent); background: var(--bg1); color: var(--fg1); font-family: var(--font-mono); font-weight: 300; resize: vertical; -webkit-appearance: none; box-shadow: var(--shadow-sm); transition: border-color 0.2s; }
+textarea:focus { outline: none; border-color: var(--focus); box-shadow: var(--shadow-md); }
+textarea::placeholder { color: var(--fg2); font-style: italic; }
+.btn { width: 100%; padding: 10px; font-size: 0.875rem; font-weight: 500; font-family: var(--font-mono); border: 1px solid var(--accent); background: var(--bg2); color: var(--fg1); margin-top: var(--space-md); cursor: pointer; -webkit-tap-highlight-color: transparent; box-shadow: var(--shadow-sm); transition: all 0.15s; letter-spacing: 0.05em; }
+.btn:hover:not(:disabled) { background: var(--bg3); border-color: var(--focus); color: var(--fg0); box-shadow: var(--shadow-md); transform: translateY(-1px); }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+#genBtn.cancel-mode { color: var(--urgent); border-color: var(--urgent); }
+#genBtn.cancel-mode:hover:not(:disabled) { background: rgba(184,84,80,0.15); color: var(--urgent); border-color: var(--urgent); }
+#pauseBtn { background: var(--bg1); color: var(--fg2); border-color: var(--accent); display: none; }
+#status { margin-top: var(--space-md); font-size: 0.75rem; color: var(--fg2); min-height: 22px; font-style: italic; }
+#progressWrap { width: 100%; height: 4px; background: var(--bg3); margin-top: var(--space-sm); overflow: hidden; display: none; }
+#progressBar { height: 100%; background: var(--fg2); width: 0%; transition: width 0.3s; }
+#scrubber { display: none; margin-top: var(--space-md); }
+#scrubberTrack { width: 100%; height: 28px; background: var(--bg1); border: 1px solid var(--accent); position: relative; cursor: pointer; }
+#scrubberFill { height: 100%; background: var(--bg3); position: absolute; left: 0; top: 0; pointer-events: none; }
+#scrubberBuffered { height: 100%; background: var(--bg2); position: absolute; left: 0; top: 0; pointer-events: none; }
+#scrubberTime { font-size: 0.65rem; color: var(--fg2); margin-top: var(--space-xs); text-align: center; }
+#replayWrap { margin-top: var(--space-lg); display: none; border: 1px solid var(--accent); background: var(--bg1); padding: var(--space-sm) var(--space-md); }
+#replayWrap audio { width: 100%; margin-top: var(--space-sm); }
+#replayLabel { font-size: 0.65rem; color: var(--fg2); text-transform: uppercase; letter-spacing: 0.15em; }
 </style>
 </head>
 <body>
-<h1>Fish TTS</h1>
-<textarea id="text" placeholder="Paste text here..."></textarea>
-<button class="btn" id="genBtn" onclick="generate()">Generate</button>
-<button class="btn" id="pauseBtn" onclick="togglePause()">Pause</button>
+<h1>> Fish TTS</h1>
+<textarea id="text" placeholder="paste text here..."></textarea>
+<button class="btn" id="genBtn" onclick="handleGenBtn()">generate</button>
+<button class="btn" id="pauseBtn" onclick="togglePause()">pause</button>
 <div id="status"></div>
 <div id="progressWrap"><div id="progressBar"></div></div>
 <div id="scrubber">
@@ -122,6 +138,7 @@ let playbackStarted = false;
 let genDone = false;
 let decodedBuffers = [];
 let activeSources = [];
+let isGenerating = false;
 
 function fmt(sec) {
     const m = Math.floor(sec / 60);
@@ -296,7 +313,7 @@ function startPolling(jobId) {
                 setProgress(-1);
                 stopScrubberLoop();
                 document.getElementById('scrubber').style.display = 'none';
-                document.getElementById('genBtn').disabled = false;
+                setGenBtn('generate');
                 return;
             }
             const d = await r.json();
@@ -314,12 +331,26 @@ function startPolling(jobId) {
 
             if (!d.done) {
                 if (playbackStarted) {
-                    setStatus('Generating... ' + chunks + '/' + total + ' chunks');
+                    setStatus('generating... ' + chunks + '/' + total + ' chunks');
                 } else if (!audioCtx) {
-                    setStatus('Generating... ' + chunks + '/' + total + ' chunks (no audio — tap Generate to listen)');
+                    setStatus('generating... ' + chunks + '/' + total + ' chunks (no audio — tap generate to listen)');
                 }
                 setProgress(d.total ? chunks / d.total : 0);
             } else {
+                // Check if cancelled (non-zero return code and flagged)
+                if (d.cancelled || (d.returncode !== 0 && d.returncode !== null)) {
+                    setStatus('cancelled.');
+                    setProgress(-1);
+                    stopAllSources();
+                    stopScrubberLoop();
+                    document.getElementById('scrubber').style.display = 'none';
+                    document.getElementById('pauseBtn').style.display = 'none';
+                    setGenBtn('generate');
+                    clearInterval(pollTimer);
+                    pollTimer = null;
+                    localStorage.removeItem('tts_job');
+                    return;
+                }
                 if (audioCtx) {
                     while (fetchedChunks < chunks) {
                         const ok = await fetchAndScheduleChunk(jobId, fetchedChunks);
@@ -330,10 +361,10 @@ function startPolling(jobId) {
                     }
                 }
                 genDone = true;
-                setStatus('Done! ' + d.total + ' chunks in ' + d.elapsed_s.toFixed(1) + 's');
+                setStatus('done — ' + d.total + ' chunks in ' + d.elapsed_s.toFixed(1) + 's');
                 setProgress(1);
                 showFinalPlayer(jobId, d.total, d.elapsed_s.toFixed(1));
-                document.getElementById('genBtn').disabled = false;
+                setGenBtn('generate');
                 document.getElementById('pauseBtn').style.display = 'none';
                 clearInterval(pollTimer);
                 pollTimer = null;
@@ -343,19 +374,52 @@ function startPolling(jobId) {
     }, 1500);
 }
 
+function setGenBtn(mode) {
+    const btn = document.getElementById('genBtn');
+    if (mode === 'cancel') {
+        btn.textContent = 'cancel';
+        btn.classList.add('cancel-mode');
+        btn.disabled = false;
+        isGenerating = true;
+    } else {
+        btn.textContent = 'generate';
+        btn.classList.remove('cancel-mode');
+        btn.disabled = false;
+        isGenerating = false;
+    }
+}
+
+function handleGenBtn() {
+    if (isGenerating) {
+        cancelGeneration();
+    } else {
+        generate();
+    }
+}
+
+async function cancelGeneration() {
+    if (!currentJobId) return;
+    const btn = document.getElementById('genBtn');
+    btn.disabled = true;
+    setStatus('cancelling...');
+    try {
+        await fetch('/cancel/' + currentJobId, { method: 'POST' });
+    } catch (e) {}
+    // cleanup happens when polling detects the process exited
+}
+
 async function generate() {
     const text = document.getElementById('text').value.trim();
     if (!text) return;
 
-    const btn = document.getElementById('genBtn');
-    btn.disabled = true;
-    setStatus('Starting...');
+    setGenBtn('cancel');
+    setStatus('starting...');
     setProgress(0);
     document.getElementById('replayWrap').style.display = 'none';
     document.getElementById('replay').src = '';
     document.getElementById('scrubber').style.display = 'none';
     document.getElementById('pauseBtn').style.display = 'block';
-    document.getElementById('pauseBtn').textContent = 'Pause';
+    document.getElementById('pauseBtn').textContent = 'pause';
     isPaused = false;
     playbackStarted = false;
     pendingBuffers = [];
@@ -374,8 +438,8 @@ async function generate() {
     try {
         const resp = await fetch('/generate', { method: 'POST', body: text });
         if (resp.status === 409) {
-            setStatus('Another generation in progress.');
-            btn.disabled = false;
+            setStatus('another generation in progress.');
+            setGenBtn('generate');
             document.getElementById('pauseBtn').style.display = 'none';
             return;
         }
@@ -384,8 +448,8 @@ async function generate() {
         localStorage.setItem('tts_job', data.job_id);
         startPolling(data.job_id);
     } catch (err) {
-        setStatus('Error: ' + err.message);
-        btn.disabled = false;
+        setStatus('error: ' + err.message);
+        setGenBtn('generate');
     }
 }
 
@@ -394,8 +458,8 @@ async function generate() {
     const saved = localStorage.getItem('tts_job');
     if (saved) {
         currentJobId = saved;
-        setStatus('Reconnecting to job ' + saved + '...');
-        document.getElementById('genBtn').disabled = true;
+        setStatus('reconnecting to job ' + saved + '...');
+        setGenBtn('cancel');
         startPolling(saved);
     }
 })();
@@ -433,6 +497,9 @@ class TTSHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/generate":
             self._handle_generate()
+        elif self.path.startswith("/cancel/"):
+            job_id = self.path.split("/cancel/")[1]
+            self._handle_cancel(job_id)
         else:
             self.send_error(404)
 
@@ -481,6 +548,7 @@ class TTSHandler(BaseHTTPRequestHandler):
             "total_chunks": None,
             "done": False,
             "returncode": None,
+            "cancelled": False,
         }
 
         def _monitor():
@@ -502,6 +570,29 @@ class TTSHandler(BaseHTTPRequestHandler):
         threading.Thread(target=_monitor, daemon=True).start()
         self._json_response(202, {"job_id": job_id})
 
+    def _handle_cancel(self, job_id):
+        if job_id not in _jobs:
+            self._json_response(404, {"error": "unknown job"})
+            return
+
+        job = _jobs[job_id]
+        if job["done"]:
+            self._json_response(200, {"status": "already done"})
+            return
+
+        job["cancelled"] = True
+        proc = job["proc"]
+        proc.terminate()
+        # Give it 2s to exit gracefully, then force kill
+        def _force_kill():
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        threading.Thread(target=_force_kill, daemon=True).start()
+        print(f"[{job_id}] Cancelled by user")
+        self._json_response(200, {"status": "cancelled"})
+
     def _serve_status(self, job_id):
         if job_id not in _jobs:
             self._json_response(404, {"error": "unknown job"})
@@ -516,6 +607,7 @@ class TTSHandler(BaseHTTPRequestHandler):
             "total": job["total_chunks"],
             "done": job["done"],
             "returncode": job["returncode"],
+            "cancelled": job["cancelled"],
             "elapsed_s": round(time.time() - job["started"], 1),
         })
 
