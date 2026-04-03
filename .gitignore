@@ -117,6 +117,8 @@ asr-label*
 # -----------
 verify-weights/target/
 verify-weights/output.wav
+verify-weights/debug-chunks.txt
+verify-weights/ref_cache.bin
 
 # Exported Weight Files
 # ---------------------

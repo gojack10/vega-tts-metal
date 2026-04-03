@@ -1347,6 +1347,8 @@ fn run_t2(export_dir: &PathBuf) {
 
 const N_LAYERS: usize = 28;
 const VOCAB_SIZE: usize = 155776;
+const TRIM_OFFSET: usize = 151647; // First token ID in trimmed output vocab (im_end)
+const TRIMMED_VOCAB: usize = 4107;  // 155753 - 151647 + 1 = IDs 151647..=155753
 
 /// Layer weights for a single transformer layer
 struct LayerWeights {
@@ -11983,7 +11985,15 @@ fn run_generate(config: &GenerateConfig) {
     let norm_w = model.load_1d("norm.weight");
     let norm_w_buf = gpu.upload_f32(norm_w.as_slice().unwrap());
     let (output_w_bytes, _) = model.load_raw_bf16("output.weight");
-    let output_w_buf = gpu.upload_bytes(&output_w_bytes);
+    // Trim output weight to only rows TRIM_OFFSET..TRIM_OFFSET+TRIMMED_VOCAB (8.4MB vs 319MB)
+    let row_bytes = DIM * 2; // bf16
+    let trim_start = TRIM_OFFSET * row_bytes;
+    let trim_end = (TRIM_OFFSET + TRIMMED_VOCAB) * row_bytes;
+    let output_w_buf = gpu.upload_bytes(&output_w_bytes[trim_start..trim_end]);
+    println!("  output.weight trimmed: [{}, {}] -> [{}, {}] ({:.1}MB -> {:.1}MB)",
+        VOCAB_SIZE, DIM, TRIMMED_VOCAB, DIM,
+        (VOCAB_SIZE * DIM * 2) as f64 / 1e6,
+        (TRIMMED_VOCAB * DIM * 2) as f64 / 1e6);
 
     // Load fast AR weights
     println!("  Uploading fast AR weights to GPU...");
@@ -12029,7 +12039,7 @@ fn run_generate(config: &GenerateConfig) {
     // Batched logits scratch: pack hidden states, run rms_norm + matvec in one cmd buffer
     let logits_h_packed_buf = gpu.alloc_buffer((3 * DIM * std::mem::size_of::<f32>()) as u64);
     let logits_normed_buf = gpu.alloc_buffer((3 * DIM * std::mem::size_of::<f32>()) as u64);
-    let logits_packed_buf = gpu.alloc_buffer((3 * VOCAB_SIZE * std::mem::size_of::<f32>()) as u64);
+    let logits_packed_buf = gpu.alloc_buffer((3 * TRIMMED_VOCAB * std::mem::size_of::<f32>()) as u64);
     let fast_freqs_cis = precompute_freqs_cis(NUM_CODEBOOKS, FAST_HEAD_DIM, ROPE_BASE);
     let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
     let speaker_tokens = tokenizer.encode("<|speaker:0|>");
@@ -12532,7 +12542,7 @@ fn run_generate(config: &GenerateConfig) {
             let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
             gpu.gpu_rms_norm(&hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
             let hidden_normed = gpu.read_f32(&normed_buf, DIM);
-            let current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
+            let current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, TRIMMED_VOCAB, DIM);
 
             let restore_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
             println!("  Restore + text prefill (GPU): {:.0}ms ({} text tokens)", restore_prefill_ms, text_len);
@@ -12580,16 +12590,20 @@ fn run_generate(config: &GenerateConfig) {
 
                 let logits = &mut elem_current_logits[elem];
                 if step < elem_min_tokens[elem] {
-                    logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
+                    logits[tokenizer.im_end_id - TRIM_OFFSET] = f32::NEG_INFINITY;
                 }
 
                 let sem_hist = &elem_prev_tokens_2d[elem][0];
-                let sem_window: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
-                let semantic_token = sample_logits(
+                let sem_window_orig: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
+                let sem_window_trimmed: Vec<usize> = sem_window_orig.iter()
+                    .map(|&id| id - TRIM_OFFSET)
+                    .collect();
+                let trimmed_index = sample_logits(
                     logits, config.temperature, config.top_k, config.top_p,
                     &mut rng,
-                    if sem_window.is_empty() { None } else { Some(sem_window) },
+                    if sem_window_trimmed.is_empty() { None } else { Some(&sem_window_trimmed) },
                 );
+                let semantic_token = trimmed_index + TRIM_OFFSET;
                 elem_prev_tokens_2d[elem][0].push(semantic_token);
                 step_semantic_tokens[elem] = semantic_token;
 
@@ -12853,14 +12867,14 @@ fn run_generate(config: &GenerateConfig) {
                     // Single command buffer: rms_norm(3 rows) + matvec_batch3
                     let cmd = gpu.queue.new_command_buffer();
                     gpu.encode_rms_norm(cmd, &logits_h_packed_buf, &norm_w_buf, &logits_normed_buf, 3, DIM as u32, NORM_EPS);
-                    gpu.encode_matvec_batch3(cmd, &output_w_buf, &logits_normed_buf, &logits_packed_buf, VOCAB_SIZE as u32, DIM as u32);
+                    gpu.encode_matvec_batch3(cmd, &output_w_buf, &logits_normed_buf, &logits_packed_buf, TRIMMED_VOCAB as u32, DIM as u32);
                     cmd.commit();
                     cmd.wait_until_completed();
                     // Unpack logits
-                    let packed = gpu.read_f32(&logits_packed_buf, 3 * VOCAB_SIZE);
-                    elem_current_logits[active_elems[0]] = packed[..VOCAB_SIZE].to_vec();
-                    elem_current_logits[active_elems[1]] = packed[VOCAB_SIZE..2 * VOCAB_SIZE].to_vec();
-                    elem_current_logits[active_elems[2]] = packed[2 * VOCAB_SIZE..].to_vec();
+                    let packed = gpu.read_f32(&logits_packed_buf, 3 * TRIMMED_VOCAB);
+                    elem_current_logits[active_elems[0]] = packed[..TRIMMED_VOCAB].to_vec();
+                    elem_current_logits[active_elems[1]] = packed[TRIMMED_VOCAB..2 * TRIMMED_VOCAB].to_vec();
+                    elem_current_logits[active_elems[2]] = packed[2 * TRIMMED_VOCAB..].to_vec();
                     for &elem in &active_elems {
                         elem_current_pos[elem] += 1;
                     }
@@ -12878,12 +12892,12 @@ fn run_generate(config: &GenerateConfig) {
                     }
                     let cmd = gpu.queue.new_command_buffer();
                     gpu.encode_rms_norm(cmd, &logits_h_packed_buf, &norm_w_buf, &logits_normed_buf, 2, DIM as u32, NORM_EPS);
-                    gpu.encode_matvec_batch2(cmd, &output_w_buf, &logits_normed_buf, &logits_packed_buf, VOCAB_SIZE as u32, DIM as u32);
+                    gpu.encode_matvec_batch2(cmd, &output_w_buf, &logits_normed_buf, &logits_packed_buf, TRIMMED_VOCAB as u32, DIM as u32);
                     cmd.commit();
                     cmd.wait_until_completed();
-                    let packed = gpu.read_f32(&logits_packed_buf, 2 * VOCAB_SIZE);
-                    elem_current_logits[active_elems[0]] = packed[..VOCAB_SIZE].to_vec();
-                    elem_current_logits[active_elems[1]] = packed[VOCAB_SIZE..].to_vec();
+                    let packed = gpu.read_f32(&logits_packed_buf, 2 * TRIMMED_VOCAB);
+                    elem_current_logits[active_elems[0]] = packed[..TRIMMED_VOCAB].to_vec();
+                    elem_current_logits[active_elems[1]] = packed[TRIMMED_VOCAB..].to_vec();
                     for &elem in &active_elems {
                         elem_current_pos[elem] += 1;
                     }
@@ -12894,7 +12908,7 @@ fn run_generate(config: &GenerateConfig) {
                     let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
                     gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
                     let h_normed = gpu.read_f32(&normed_buf, DIM);
-                    elem_current_logits[elem] = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+                    elem_current_logits[elem] = gpu.matvec_f32(&output_w_buf, &h_normed, TRIMMED_VOCAB, DIM);
                     elem_current_pos[elem] += 1;
                 }
                 _ => unreachable!(),
@@ -13260,7 +13274,11 @@ fn run_stream(config: &GenerateConfig) {
     let norm_w = model.load_1d("norm.weight");
     let norm_w_buf = gpu.upload_f32(norm_w.as_slice().unwrap());
     let (output_w_bytes, _) = model.load_raw_bf16("output.weight");
-    let output_w_buf = gpu.upload_bytes(&output_w_bytes);
+    // Trim output weight to only rows TRIM_OFFSET..TRIM_OFFSET+TRIMMED_VOCAB (8.4MB vs 319MB)
+    let row_bytes = DIM * 2; // bf16
+    let trim_start = TRIM_OFFSET * row_bytes;
+    let trim_end = (TRIM_OFFSET + TRIMMED_VOCAB) * row_bytes;
+    let output_w_buf = gpu.upload_bytes(&output_w_bytes[trim_start..trim_end]);
 
     // Load fast AR weights
     println!("  Uploading fast AR weights to GPU...");
@@ -13769,7 +13787,7 @@ fn run_stream(config: &GenerateConfig) {
         let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
         gpu.gpu_rms_norm(&hidden_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
         let hidden_normed = gpu.read_f32(&normed_buf, DIM);
-        let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, VOCAB_SIZE, DIM);
+        let mut current_logits = gpu.matvec_f32(&output_w_buf, &hidden_normed, TRIMMED_VOCAB, DIM);
 
         // Autoregressive generation
         let mut chunk_codes: Vec<Vec<i64>> = Vec::new();
@@ -13787,19 +13805,23 @@ fn run_stream(config: &GenerateConfig) {
         let mut reached_end = false;
         for step in 0..effective_max {
             if step < min_tokens {
-                current_logits[tokenizer.im_end_id] = f32::NEG_INFINITY;
+                current_logits[tokenizer.im_end_id - TRIM_OFFSET] = f32::NEG_INFINITY;
             }
 
             let sem_hist = &prev_tokens_2d[0];
-            let sem_window: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
-            let semantic_token = sample_logits(
+            let sem_window_orig: &[usize] = &sem_hist[sem_hist.len().saturating_sub(4)..];
+            let sem_window_trimmed: Vec<usize> = sem_window_orig.iter()
+                .map(|&id| id - TRIM_OFFSET)
+                .collect();
+            let trimmed_index = sample_logits(
                 &current_logits,
                 config.temperature,
                 config.top_k,
                 config.top_p,
                 &mut rng,
-                if sem_window.is_empty() { None } else { Some(sem_window) },
+                if sem_window_trimmed.is_empty() { None } else { Some(&sem_window_trimmed) },
             );
+            let semantic_token = trimmed_index + TRIM_OFFSET;
             prev_tokens_2d[0].push(semantic_token);
 
             if semantic_token == tokenizer.im_end_id {
@@ -13907,7 +13929,7 @@ fn run_stream(config: &GenerateConfig) {
             let normed_buf = gpu.alloc_buffer((DIM * 4) as u64);
             gpu.gpu_rms_norm(&h_buf, &norm_w_buf, &normed_buf, 1, DIM as u32, NORM_EPS);
             let h_normed = gpu.read_f32(&normed_buf, DIM);
-            current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, VOCAB_SIZE, DIM);
+            current_logits = gpu.matvec_f32(&output_w_buf, &h_normed, TRIMMED_VOCAB, DIM);
 
             current_pos += 1;
         }
