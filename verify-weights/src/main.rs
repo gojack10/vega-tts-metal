@@ -924,6 +924,58 @@ impl CodecBin {
     }
 }
 
+/// Pre-cached DAC ConvTranspose1d weights: transposed to GEMM layout and uploaded as f16 GPU buffers.
+/// Created once at startup, reused for every DAC decode call (eliminates per-call CPU transpose +
+/// f32→f16 conversion + GPU upload for ~48MB of weights across 4 decoder blocks).
+struct DacGpuCache {
+    /// (transposed_weight_buf, bias_buf) for decoder blocks 0-3 (decoder.model.1-4)
+    ct_buffers: Vec<(metal::Buffer, metal::Buffer)>,
+}
+
+impl DacGpuCache {
+    fn new(codec: &CodecBin, gpu: &GpuContext) -> Self {
+        let warmup_start = Instant::now();
+        let blocks: [(usize, usize, usize); 4] = [
+            (1536, 768, 16),  // decoder.model.1: stride=8, ks=16
+            (768, 384, 16),   // decoder.model.2: stride=8, ks=16
+            (384, 192, 8),    // decoder.model.3: stride=4, ks=8
+            (192, 96, 4),     // decoder.model.4: stride=2, ks=4
+        ];
+        let mut ct_buffers = Vec::with_capacity(4);
+        for (i, &(in_dim, out_dim, kernel_size)) in blocks.iter().enumerate() {
+            let prefix = format!("decoder.model.{}", i + 1);
+            let out_ch_ks = out_dim * kernel_size;
+            let in_ch = in_dim;
+
+            // Load weight [in_ch, out_ch*ks], transpose to [out_ch*ks, in_ch]
+            let (ct_w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
+            let mut ct_w_t = vec![0.0f32; ct_w.len()];
+            for r in 0..in_ch {
+                for c in 0..out_ch_ks {
+                    ct_w_t[c * in_ch + r] = ct_w[r * out_ch_ks + c];
+                }
+            }
+            let ct_w_f16: Vec<f16> = Vec::from_f32_slice(&ct_w_t);
+            let w_buf = gpu.upload_f16(&ct_w_f16);
+
+            // Load bias
+            let ct_b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
+            let ct_b_f16: Vec<f16> = Vec::from_f32_slice(&ct_b);
+            let bias_buf = gpu.upload_f16(&ct_b_f16);
+
+            ct_buffers.push((w_buf, bias_buf));
+        }
+
+        let elapsed = warmup_start.elapsed();
+        println!(
+            "  DAC GPU buffer cache: 4 ConvTranspose1d weights pre-transposed+uploaded in {:.0}ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+
+        DacGpuCache { ct_buffers }
+    }
+}
+
 // =====================================================================
 // Comparison helpers
 // =====================================================================
@@ -11008,7 +11060,7 @@ fn chunk_text(text: &str) -> Vec<String> {
 /// GPU f16 DAC decoder. Runs codebook/transformer/upsample on CPU, then
 /// decoder blocks on GPU using f16 GEMM kernels. ConvTranspose1d stays on CPU.
 /// When use_dac_queue=true, uses gpu.dac_queue for GPU work (concurrent with main decode).
-fn dac_decode_gpu_f16(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext, use_dac_queue: bool) -> Vec<f32> {
+fn dac_decode_gpu_f16(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext, use_dac_queue: bool, dac_cache: &DacGpuCache) -> Vec<f32> {
     let t_len = all_codes.len();
     let queue: &metal::CommandQueueRef = if use_dac_queue { &gpu.dac_queue } else { &gpu.queue };
 
@@ -11191,21 +11243,8 @@ fn dac_decode_gpu_f16(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext
         let in_ch = *in_dim;
         let out_ch_ks = *out_dim_b * kernel_size_ct;
 
-        // Load weight [in_ch, out_ch*ks], transpose to [out_ch*ks, in_ch], upload as f16
-        let (ct_w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
-        let mut ct_w_t = vec![0.0f32; ct_w.len()];
-        for r in 0..in_ch {
-            for c in 0..out_ch_ks {
-                ct_w_t[c * in_ch + r] = ct_w[r * out_ch_ks + c];
-            }
-        }
-        let ct_w_f16: Vec<f16> = Vec::from_f32_slice(&ct_w_t);
-        let w_buf = gpu.upload_f16(&ct_w_f16);
-
-        // Load bias as f16
-        let ct_b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
-        let ct_b_f16: Vec<f16> = Vec::from_f32_slice(&ct_b);
-        let bias_buf = gpu.upload_f16(&ct_b_f16);
+        // Use pre-cached transposed weight + bias GPU buffers (Area 51)
+        let (ref w_buf, ref bias_buf) = dac_cache.ct_buffers[i];
 
         // GEMM: weight_t[out_ch*ks, in_ch] @ snake[in_ch, in_len] -> gemm_out[out_ch*ks, in_len]
         let gemm_out_buf = gpu.new_f16_buffer_zeroed(out_ch_ks * cur_len);
@@ -12047,6 +12086,7 @@ fn run_generate(config: &GenerateConfig) {
     // Load codec once for DAC decode (Arc for sharing with background DAC threads)
     let codec = std::sync::Arc::new(CodecBin::open(&config.export_dir));
     codec.warmup_dac_cache();
+    let dac_cache = std::sync::Arc::new(DacGpuCache::new(&codec, &gpu));
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
@@ -12999,6 +13039,7 @@ fn run_generate(config: &GenerateConfig) {
             let final_codes = elem_chunk_codes[elem].clone();
             let codec_clone = std::sync::Arc::clone(&codec);
             let gpu_clone = std::sync::Arc::clone(&gpu);
+            let dac_cache_clone = std::sync::Arc::clone(&dac_cache);
             let dac_start = Instant::now();
             println!("  [Pipeline] Spawning background DAC for chunk {}...", chunk_idx + 1);
             let dump_dir_clone = dump_dir.clone();
@@ -13006,7 +13047,7 @@ fn run_generate(config: &GenerateConfig) {
             let dac_chunk_idx = chunk_idx; // capture for debug prints
             let dac_num_steps = elem_chunk_codes[elem].len(); // codebook steps fed to DAC
             let handle = std::thread::spawn(move || {
-                let audio = dac_decode_gpu_f16(&final_codes, &codec_clone, &gpu_clone, true);
+                let audio = dac_decode_gpu_f16(&final_codes, &codec_clone, &gpu_clone, true, &dac_cache_clone);
                 let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
 
                 // DEBUG: DAC output analysis
@@ -13323,6 +13364,7 @@ fn run_stream(config: &GenerateConfig) {
     // Load codec once for DAC decode (Arc for sharing with background DAC threads)
     let codec = std::sync::Arc::new(CodecBin::open(&config.export_dir));
     codec.warmup_dac_cache();
+    let dac_cache = std::sync::Arc::new(DacGpuCache::new(&codec, &gpu));
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
@@ -13958,10 +14000,11 @@ fn run_stream(config: &GenerateConfig) {
         // Spawn DAC decode on background thread (pipelined with next chunk's GPU decode)
         let codec_clone = std::sync::Arc::clone(&codec);
         let gpu_clone = std::sync::Arc::clone(&gpu);
+        let dac_cache_clone = std::sync::Arc::clone(&dac_cache);
         let dac_start = Instant::now();
         println!("  [Pipeline] Spawning background DAC for chunk {}...", chunk_idx + 1);
         let handle = std::thread::spawn(move || {
-            let audio = dac_decode_gpu_f16(&chunk_codes, &codec_clone, &gpu_clone, true);
+            let audio = dac_decode_gpu_f16(&chunk_codes, &codec_clone, &gpu_clone, true, &dac_cache_clone);
             let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
             (audio, dac_ms)
         });
