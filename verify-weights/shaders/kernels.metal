@@ -1595,3 +1595,22 @@ kernel void f16_conv_transpose1d_col2im(
 
     output[(uint64_t)oc * out_len + ot] = half(sum);
 }
+
+// =============================================================================
+// f16 causal padding: copy input [channels, length] into padded output [channels, padded_len]
+// Output buffer MUST be pre-zeroed. Copies input to position pad_left within each channel.
+// =============================================================================
+kernel void f16_causal_pad(
+    device const half *input [[buffer(0)]],
+    device half *output [[buffer(1)]],
+    constant uint &channels [[buffer(2)]],
+    constant uint &length [[buffer(3)]],
+    constant uint &padded_len [[buffer(4)]],
+    constant uint &pad_left [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    uint c = tid.y;
+    uint t = tid.x;
+    if (c >= channels || t >= length) return;
+    output[c * padded_len + pad_left + t] = input[c * length + t];
+}

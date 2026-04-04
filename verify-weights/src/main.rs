@@ -924,30 +924,77 @@ impl CodecBin {
     }
 }
 
-/// Pre-cached DAC ConvTranspose1d weights: transposed to GEMM layout and uploaded as f16 GPU buffers.
-/// Created once at startup, reused for every DAC decode call (eliminates per-call CPU transpose +
-/// f32→f16 conversion + GPU upload for ~48MB of weights across 4 decoder blocks).
+/// Pre-cached DAC decoder weights: ALL weights pre-converted to f16 and uploaded as GPU buffers.
+/// Created once at startup, reused for every DAC decode call. Eliminates per-call CPU→GPU weight
+/// uploads, f32→f16 conversion, and weight extraction overhead (~72 GPU syncs → 1).
 struct DacGpuCache {
-    /// (transposed_weight_buf, bias_buf) for decoder blocks 0-3 (decoder.model.1-4)
+    /// (transposed_weight_buf, bias_buf) for ConvTranspose1d in decoder blocks 0-3
     ct_buffers: Vec<(metal::Buffer, metal::Buffer)>,
+
+    /// Initial conv (k=7, 1024→1536): weight stored as [7, 1536, 1024] with per-tap access via offset
+    initial_conv_weight: metal::Buffer,
+    initial_conv_bias: metal::Buffer,
+
+    /// Per decoder block snake alpha (4 blocks)
+    block_snake_alpha: Vec<metal::Buffer>,
+
+    /// Per residual unit (4 blocks x 3 RUs = 12), indexed as [block_idx * 3 + ru_idx]
+    ru_snake1_alpha: Vec<metal::Buffer>,
+    ru_conv1_weight: Vec<metal::Buffer>,   // [7, ch, ch] f16, 7 taps packed contiguously
+    ru_conv1_bias: Vec<metal::Buffer>,
+    ru_snake2_alpha: Vec<metal::Buffer>,
+    ru_conv2_weight: Vec<metal::Buffer>,   // [ch, ch] f16 (k=1)
+    ru_conv2_bias: Vec<metal::Buffer>,
+
+    /// Final layers
+    final_snake_alpha: metal::Buffer,
+    final_conv_weight: metal::Buffer,      // [7, 1, 96] f16, 7 taps packed
+    final_conv_bias: metal::Buffer,
 }
 
 impl DacGpuCache {
+    /// Extract conv1d weight taps: from [out_ch, in_ch, kernel_size] to [kernel_size, out_ch, in_ch]
+    /// and upload as a single contiguous f16 GPU buffer.
+    fn extract_conv_taps(weight_f32: &[f32], out_ch: usize, in_ch: usize, kernel_size: usize, gpu: &GpuContext) -> metal::Buffer {
+        let mut extracted = vec![0.0f32; kernel_size * out_ch * in_ch];
+        for k in 0..kernel_size {
+            for oc in 0..out_ch {
+                for ic in 0..in_ch {
+                    extracted[k * out_ch * in_ch + oc * in_ch + ic] =
+                        weight_f32[oc * in_ch * kernel_size + ic * kernel_size + k];
+                }
+            }
+        }
+        let f16_data: Vec<f16> = Vec::from_f32_slice(&extracted);
+        gpu.upload_f16(&f16_data)
+    }
+
     fn new(codec: &CodecBin, gpu: &GpuContext) -> Self {
         let warmup_start = Instant::now();
-        let blocks: [(usize, usize, usize); 4] = [
+
+        // ConvTranspose1d configs: (in_dim, out_dim, kernel_size)
+        let ct_blocks: [(usize, usize, usize); 4] = [
             (1536, 768, 16),  // decoder.model.1: stride=8, ks=16
             (768, 384, 16),   // decoder.model.2: stride=8, ks=16
             (384, 192, 8),    // decoder.model.3: stride=4, ks=8
             (192, 96, 4),     // decoder.model.4: stride=2, ks=4
         ];
+
+        // Decoder block configs: (in_dim, out_dim, stride)
+        let block_configs: [(usize, usize, usize); 4] = [
+            (1536, 768, 8),
+            (768, 384, 8),
+            (384, 192, 4),
+            (192, 96, 2),
+        ];
+
+        // === ConvTranspose1d weights (existing logic) ===
         let mut ct_buffers = Vec::with_capacity(4);
-        for (i, &(in_dim, out_dim, kernel_size)) in blocks.iter().enumerate() {
+        for (i, &(in_dim, out_dim, kernel_size)) in ct_blocks.iter().enumerate() {
             let prefix = format!("decoder.model.{}", i + 1);
             let out_ch_ks = out_dim * kernel_size;
             let in_ch = in_dim;
 
-            // Load weight [in_ch, out_ch*ks], transpose to [out_ch*ks, in_ch]
             let (ct_w, _, _, _) = codec.load_3d(&format!("{}.block.1.conv.weight", prefix));
             let mut ct_w_t = vec![0.0f32; ct_w.len()];
             for r in 0..in_ch {
@@ -958,7 +1005,6 @@ impl DacGpuCache {
             let ct_w_f16: Vec<f16> = Vec::from_f32_slice(&ct_w_t);
             let w_buf = gpu.upload_f16(&ct_w_f16);
 
-            // Load bias
             let ct_b = codec.load_1d(&format!("{}.block.1.conv.bias", prefix));
             let ct_b_f16: Vec<f16> = Vec::from_f32_slice(&ct_b);
             let bias_buf = gpu.upload_f16(&ct_b_f16);
@@ -966,13 +1012,88 @@ impl DacGpuCache {
             ct_buffers.push((w_buf, bias_buf));
         }
 
+        // === Initial conv (decoder.model.0): k=7, 1024→1536 ===
+        let (init_w_f32, _) = codec.load_flat("decoder.model.0.conv.weight");
+        let initial_conv_weight = Self::extract_conv_taps(&init_w_f32, 1536, 1024, 7, gpu);
+        let init_b_f32 = codec.load_1d("decoder.model.0.conv.bias");
+        let initial_conv_bias = gpu.upload_f16(&Vec::from_f32_slice(&init_b_f32));
+
+        // === Per-block snake alphas ===
+        let mut block_snake_alpha = Vec::with_capacity(4);
+        for i in 0..4 {
+            let alpha_f32 = codec.load_1d(&format!("decoder.model.{}.block.0.alpha", i + 1));
+            block_snake_alpha.push(gpu.upload_f16(&Vec::from_f32_slice(&alpha_f32)));
+        }
+
+        // === Per residual unit weights (4 blocks x 3 RUs = 12) ===
+        let mut ru_snake1_alpha = Vec::with_capacity(12);
+        let mut ru_conv1_weight = Vec::with_capacity(12);
+        let mut ru_conv1_bias = Vec::with_capacity(12);
+        let mut ru_snake2_alpha = Vec::with_capacity(12);
+        let mut ru_conv2_weight = Vec::with_capacity(12);
+        let mut ru_conv2_bias = Vec::with_capacity(12);
+
+        for (block_idx, &(_in_dim, out_dim, _stride)) in block_configs.iter().enumerate() {
+            let ch = out_dim; // RU channels = block output dim
+            for ru_idx in 0..3 {
+                let ru_prefix = format!("decoder.model.{}.block.{}", block_idx + 1, ru_idx + 2);
+
+                // Snake1 alpha
+                let alpha1 = codec.load_1d(&format!("{}.block.0.alpha", ru_prefix));
+                ru_snake1_alpha.push(gpu.upload_f16(&Vec::from_f32_slice(&alpha1)));
+
+                // Conv1 (k=7): extract taps [7, ch, ch]
+                let (conv1_w_f32, _) = codec.load_flat(&format!("{}.block.1.conv.weight", ru_prefix));
+                ru_conv1_weight.push(Self::extract_conv_taps(&conv1_w_f32, ch, ch, 7, gpu));
+
+                let conv1_b = codec.load_1d(&format!("{}.block.1.conv.bias", ru_prefix));
+                ru_conv1_bias.push(gpu.upload_f16(&Vec::from_f32_slice(&conv1_b)));
+
+                // Snake2 alpha
+                let alpha2 = codec.load_1d(&format!("{}.block.2.alpha", ru_prefix));
+                ru_snake2_alpha.push(gpu.upload_f16(&Vec::from_f32_slice(&alpha2)));
+
+                // Conv2 (k=1): weight [ch, ch, 1] -> [ch, ch]
+                let (conv2_w_f32, _) = codec.load_flat(&format!("{}.block.3.conv.weight", ru_prefix));
+                let conv2_w_f16: Vec<f16> = Vec::from_f32_slice(&conv2_w_f32);
+                ru_conv2_weight.push(gpu.upload_f16(&conv2_w_f16));
+
+                let conv2_b = codec.load_1d(&format!("{}.block.3.conv.bias", ru_prefix));
+                ru_conv2_bias.push(gpu.upload_f16(&Vec::from_f32_slice(&conv2_b)));
+            }
+        }
+
+        // === Final: snake alpha + conv (k=7, 96→1) ===
+        let final_alpha = codec.load_1d("decoder.model.5.alpha");
+        let final_snake_alpha = gpu.upload_f16(&Vec::from_f32_slice(&final_alpha));
+
+        let (final_w_f32, _) = codec.load_flat("decoder.model.6.conv.weight");
+        let final_conv_weight = Self::extract_conv_taps(&final_w_f32, 1, 96, 7, gpu);
+
+        let final_b = codec.load_1d("decoder.model.6.conv.bias");
+        let final_conv_bias = gpu.upload_f16(&Vec::from_f32_slice(&final_b));
+
         let elapsed = warmup_start.elapsed();
         println!(
-            "  DAC GPU buffer cache: 4 ConvTranspose1d weights pre-transposed+uploaded in {:.0}ms",
+            "  DAC GPU buffer cache: all decoder weights pre-extracted+uploaded in {:.0}ms",
             elapsed.as_secs_f64() * 1000.0
         );
 
-        DacGpuCache { ct_buffers }
+        DacGpuCache {
+            ct_buffers,
+            initial_conv_weight,
+            initial_conv_bias,
+            block_snake_alpha,
+            ru_snake1_alpha,
+            ru_conv1_weight,
+            ru_conv1_bias,
+            ru_snake2_alpha,
+            ru_conv2_weight,
+            ru_conv2_bias,
+            final_snake_alpha,
+            final_conv_weight,
+            final_conv_bias,
+        }
     }
 }
 
@@ -1761,6 +1882,7 @@ struct GpuContext {
     f16_tanh_pipeline: metal::ComputePipelineState,
     f16_gemm_nn_pipeline: metal::ComputePipelineState,
     f16_ct_col2im_pipeline: metal::ComputePipelineState,
+    f16_causal_pad_pipeline: metal::ComputePipelineState,
     // Batched matvec (B=2): reads weights once, multiplies by 2 input vectors
     matvec_batch2_pipeline: metal::ComputePipelineState,
     // Batched matvec (B=3): reads weights once, multiplies by 3 input vectors
@@ -1821,6 +1943,7 @@ impl GpuContext {
         let f16_tanh_pipeline = make_pipeline("f16_tanh");
         let f16_gemm_nn_pipeline = make_pipeline("f16_gemm_nn");
         let f16_ct_col2im_pipeline = make_pipeline("f16_conv_transpose1d_col2im");
+        let f16_causal_pad_pipeline = make_pipeline("f16_causal_pad");
         let matvec_batch2_pipeline = make_pipeline("bf16_matvec_batch2");
         let matvec_batch3_pipeline = make_pipeline("bf16_matvec_batch3");
         let dac_queue = device.new_command_queue();
@@ -1852,6 +1975,7 @@ impl GpuContext {
             f16_tanh_pipeline,
             f16_gemm_nn_pipeline,
             f16_ct_col2im_pipeline,
+            f16_causal_pad_pipeline,
             matvec_batch2_pipeline,
             matvec_batch3_pipeline,
             dac_queue,
@@ -2976,6 +3100,68 @@ impl GpuContext {
         enc.dispatch_thread_groups(
             metal::MTLSize::new(tg_x, tg_y, 1),
             metal::MTLSize::new(tg_size, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode f16 causal padding: copy input [channels, length] into padded output [channels, padded_len].
+    /// Output buffer MUST be pre-zeroed. Copies input to position pad_left within each channel.
+    fn encode_f16_causal_pad(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        input_buf: &metal::Buffer,
+        output_buf: &metal::Buffer,
+        channels: u32,
+        length: u32,
+        padded_len: u32,
+        pad_left: u32,
+    ) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.f16_causal_pad_pipeline);
+        enc.set_buffer(0, Some(input_buf), 0);
+        enc.set_buffer(1, Some(output_buf), 0);
+        enc.set_bytes(2, 4, &channels as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(3, 4, &length as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(4, 4, &padded_len as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(5, 4, &pad_left as *const u32 as *const std::ffi::c_void);
+        let tg_x = (length as u64 + 255) / 256;
+        let tg_y = channels as u64;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(tg_x, tg_y, 1),
+            metal::MTLSize::new(256, 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode f16 GEMM non-transposed with A buffer offset: C[M,N] += A[M,K] @ B[K,stride_b]
+    /// a_offset and b_offset are byte offsets into their respective buffers.
+    fn encode_f16_gemm_nn_a_offset(
+        &self,
+        cmd: &metal::CommandBufferRef,
+        a_buf: &metal::Buffer,
+        a_offset: u64,
+        b_buf: &metal::Buffer,
+        b_offset: u64,
+        c_buf: &metal::Buffer,
+        m: u32,
+        k: u32,
+        n: u32,
+        stride_b: u32,
+    ) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.f16_gemm_nn_pipeline);
+        enc.set_buffer(0, Some(a_buf), a_offset);
+        enc.set_buffer(1, Some(b_buf), b_offset);
+        enc.set_buffer(2, Some(c_buf), 0);
+        enc.set_bytes(3, 4, &m as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(4, 4, &k as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(5, 4, &n as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(6, 4, &stride_b as *const u32 as *const std::ffi::c_void);
+        let tg_x = (n as u64 + 63) / 64;
+        let tg_y = (m as u64 + 63) / 64;
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(tg_x, tg_y, 1),
+            metal::MTLSize::new(128, 1, 1),
         );
         enc.end_encoding();
     }
@@ -7798,6 +7984,163 @@ fn run_bench_dac(export_dir: &PathBuf) {
     println!("  Step 2 (transformer): done, z_q=[1, {}, {}]", z_q.d1, z_q.d2);
 
     // ===================================================================
+    // Pre-probe: GPU f16 GEMM vs CPU cblas_sgemm for transformer-sized matrices
+    // ===================================================================
+    {
+        println!("\n  === Pre-probe: GPU vs CPU GEMM for DAC transformer ===");
+        let dim = 1024usize;
+        let seq = t_len; // T=38
+
+        // Load w1 weight and get actual shape
+        let (w1_f32, w1_shape) = codec.load_flat("quantizer.post_module.layers.0.feed_forward.w1.weight");
+        let ffn_dim = w1_shape[0]; // actual FFN dimension from weight shape
+        println!("    w1 shape: [{}, {}], ffn_dim={}", w1_shape[0], w1_shape[1], ffn_dim);
+        let mut w1_t = vec![0.0f32; dim * ffn_dim];
+        for r in 0..ffn_dim {
+            for c in 0..dim {
+                w1_t[c * ffn_dim + r] = w1_f32[r * dim + c];
+            }
+        }
+        let w1_f16: Vec<f16> = Vec::from_f32_slice(&w1_t);
+        let w1_gpu_buf = gpu.upload_f16(&w1_f16);
+
+        // Load wqkv weight [3072, 1024] → transpose to [1024, 3072]
+        let (wqkv_f32, _) = codec.load_flat("quantizer.post_module.layers.0.attention.wqkv.weight");
+        let qkv_dim = 3 * dim;
+        let mut wqkv_t = vec![0.0f32; dim * qkv_dim];
+        for r in 0..qkv_dim {
+            for c in 0..dim {
+                wqkv_t[c * qkv_dim + r] = wqkv_f32[r * dim + c];
+            }
+        }
+        let wqkv_f16: Vec<f16> = Vec::from_f32_slice(&wqkv_t);
+        let wqkv_gpu_buf = gpu.upload_f16(&wqkv_f16);
+
+        // Input [dim, seq] as f16 (column-major for gemm_nn: M×N = weight×input)
+        let input_f16: Vec<f16> = vec![f16::from_f32(0.5); dim * seq];
+        let input_gpu_buf = gpu.upload_f16(&input_f16);
+        let out_w1_buf = gpu.new_f16_buffer_zeroed(ffn_dim * seq);
+        let out_qkv_buf = gpu.new_f16_buffer_zeroed(qkv_dim * seq);
+
+        // Warm up GPU
+        let cmd = gpu.queue.new_command_buffer();
+        gpu.encode_f16_gemm_nn(cmd, &w1_gpu_buf, &input_gpu_buf, 0, &out_w1_buf,
+                               ffn_dim as u32, dim as u32, seq as u32, seq as u32);
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        // --- GPU: Time 5 GEMMs × 8 layers (all per-layer transformer GEMMs) ---
+        // Per layer: qkv [3072,1024]×[1024,T], wo [1024,1024]×[1024,T], w1 [4096,1024]×[1024,T],
+        //            w3 [4096,1024]×[1024,T], w2 [1024,4096]×[4096,T]
+        // Approximate with: qkv + 2×w1 (same size as w3) + 2 smaller.
+        // For simplicity, time the two representative sizes: qkv and w1.
+
+        let n_iters = 10;
+
+        // Test 1: w1-sized GEMM [4096, 1024] × [1024, T] — individual command buffers
+        let gpu_w1_start = Instant::now();
+        for _ in 0..n_iters {
+            let cmd = gpu.queue.new_command_buffer();
+            gpu.encode_f16_gemm_nn(cmd, &w1_gpu_buf, &input_gpu_buf, 0, &out_w1_buf,
+                                   ffn_dim as u32, dim as u32, seq as u32, seq as u32);
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+        let gpu_w1_ms = gpu_w1_start.elapsed().as_secs_f64() * 1000.0 / n_iters as f64;
+
+        // Test 2: qkv-sized GEMM [3072, 1024] × [1024, T] — individual command buffers
+        let gpu_qkv_start = Instant::now();
+        for _ in 0..n_iters {
+            let cmd = gpu.queue.new_command_buffer();
+            gpu.encode_f16_gemm_nn(cmd, &wqkv_gpu_buf, &input_gpu_buf, 0, &out_qkv_buf,
+                                   qkv_dim as u32, dim as u32, seq as u32, seq as u32);
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+        let gpu_qkv_ms = gpu_qkv_start.elapsed().as_secs_f64() * 1000.0 / n_iters as f64;
+
+        // Test 3: All 5 GEMMs batched in ONE command buffer (no per-GEMM sync)
+        let wo_f16: Vec<f16> = vec![f16::from_f32(0.1); dim * dim]; // wo [1024, 1024]
+        let wo_buf = gpu.upload_f16(&wo_f16);
+        let w2_f16: Vec<f16> = vec![f16::from_f32(0.1); ffn_dim * dim]; // w2 [1024, 4096] transposed to [4096, 1024]
+        let w2_buf = gpu.upload_f16(&w2_f16);
+        let out_wo_buf = gpu.new_f16_buffer_zeroed(dim * seq);
+        let out_w3_buf = gpu.new_f16_buffer_zeroed(ffn_dim * seq);
+        let ffn_input_buf = gpu.upload_f16(&vec![f16::from_f32(0.5); ffn_dim * seq]);
+        let out_w2_buf = gpu.new_f16_buffer_zeroed(dim * seq);
+
+        // Warm up batched
+        let cmd = gpu.queue.new_command_buffer();
+        gpu.encode_f16_gemm_nn(cmd, &wqkv_gpu_buf, &input_gpu_buf, 0, &out_qkv_buf,
+                               qkv_dim as u32, dim as u32, seq as u32, seq as u32);
+        gpu.encode_f16_gemm_nn(cmd, &wo_buf, &input_gpu_buf, 0, &out_wo_buf,
+                               dim as u32, dim as u32, seq as u32, seq as u32);
+        gpu.encode_f16_gemm_nn(cmd, &w1_gpu_buf, &input_gpu_buf, 0, &out_w1_buf,
+                               ffn_dim as u32, dim as u32, seq as u32, seq as u32);
+        gpu.encode_f16_gemm_nn(cmd, &w1_gpu_buf, &input_gpu_buf, 0, &out_w3_buf,
+                               ffn_dim as u32, dim as u32, seq as u32, seq as u32);
+        gpu.encode_f16_gemm_nn(cmd, &w2_buf, &ffn_input_buf, 0, &out_w2_buf,
+                               dim as u32, ffn_dim as u32, seq as u32, seq as u32);
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let gpu_batched_start = Instant::now();
+        for _ in 0..n_iters {
+            let cmd = gpu.queue.new_command_buffer();
+            // 5 GEMMs per layer, simulate 8 layers
+            for _ in 0..8 {
+                gpu.encode_f16_gemm_nn(cmd, &wqkv_gpu_buf, &input_gpu_buf, 0, &out_qkv_buf,
+                                       qkv_dim as u32, dim as u32, seq as u32, seq as u32);
+                gpu.encode_f16_gemm_nn(cmd, &wo_buf, &input_gpu_buf, 0, &out_wo_buf,
+                                       dim as u32, dim as u32, seq as u32, seq as u32);
+                gpu.encode_f16_gemm_nn(cmd, &w1_gpu_buf, &input_gpu_buf, 0, &out_w1_buf,
+                                       ffn_dim as u32, dim as u32, seq as u32, seq as u32);
+                gpu.encode_f16_gemm_nn(cmd, &w1_gpu_buf, &input_gpu_buf, 0, &out_w3_buf,
+                                       ffn_dim as u32, dim as u32, seq as u32, seq as u32);
+                gpu.encode_f16_gemm_nn(cmd, &w2_buf, &ffn_input_buf, 0, &out_w2_buf,
+                                       dim as u32, ffn_dim as u32, seq as u32, seq as u32);
+            }
+            cmd.commit();
+            cmd.wait_until_completed();
+        }
+        let gpu_batched_ms = gpu_batched_start.elapsed().as_secs_f64() * 1000.0 / n_iters as f64;
+
+        // CPU comparison: time cblas_sgemm for same w1 size
+        let a_f32 = vec![0.5f32; seq * dim]; // [seq, dim]
+        let b_f32 = vec![0.1f32; ffn_dim * dim]; // [ffn_dim, dim] (will be transposed)
+        let mut c_f32 = vec![0.0f32; seq * ffn_dim]; // [seq, ffn_dim]
+        let cpu_w1_start = Instant::now();
+        for _ in 0..n_iters {
+            unsafe {
+                cblas_sgemm(
+                    CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_TRANS,
+                    seq as i32, ffn_dim as i32, dim as i32,
+                    1.0, a_f32.as_ptr(), dim as i32,
+                    b_f32.as_ptr(), dim as i32,
+                    0.0, c_f32.as_mut_ptr(), ffn_dim as i32,
+                );
+            }
+        }
+        let cpu_w1_ms = cpu_w1_start.elapsed().as_secs_f64() * 1000.0 / n_iters as f64;
+
+        // CPU: full 8-layer transformer (already timed above)
+        let cpu_transformer_ms = timings.transformer_ns as f64 / 1e6;
+
+        println!("    w1 GEMM [4096,1024]×[1024,{}]:", seq);
+        println!("      GPU f16 (per-cmd): {:.2}ms", gpu_w1_ms);
+        println!("      CPU f32 cblas:     {:.2}ms", cpu_w1_ms);
+        println!("      Speedup:           {:.2}x", cpu_w1_ms / gpu_w1_ms);
+        println!("    qkv GEMM [3072,1024]×[1024,{}]:", seq);
+        println!("      GPU f16 (per-cmd): {:.2}ms", gpu_qkv_ms);
+        println!("    8-layer transformer (5 GEMMs each):");
+        println!("      GPU f16 (1 cmd):   {:.2}ms", gpu_batched_ms);
+        println!("      CPU f32 cblas:     {:.2}ms", cpu_transformer_ms);
+        println!("      Speedup:           {:.2}x", cpu_transformer_ms / gpu_batched_ms);
+        println!("    Per-chunk savings:   {:.2}ms", cpu_transformer_ms - gpu_batched_ms);
+        println!("    21-chunk savings:    {:.1}ms\n", (cpu_transformer_ms - gpu_batched_ms) * 21.0);
+    }
+
+    // ===================================================================
     // Step 3: Quantizer upsample (timed per-op inside)
     // ===================================================================
     let z_q = quantizer_upsample_timed(&z_q, &codec, 1024, &mut timings);
@@ -11063,6 +11406,7 @@ fn chunk_text(text: &str) -> Vec<String> {
 fn dac_decode_gpu_f16(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext, use_dac_queue: bool, dac_cache: &DacGpuCache) -> Vec<f32> {
     let t_len = all_codes.len();
     let queue: &metal::CommandQueueRef = if use_dac_queue { &gpu.dac_queue } else { &gpu.queue };
+    let _dac_total_start = Instant::now();
 
     // ===== Phase 1: CPU (same as dac_decode) =====
     // Build codes array [1, 10, T]
@@ -11109,232 +11453,183 @@ fn dac_decode_gpu_f16(all_codes: &[Vec<i64>], codec: &CodecBin, gpu: &GpuContext
     let z_q = tensor_add(&z_q_semantic, &z_q_residual);
 
     // Post-module transformer (CPU)
+    let _phase1a_time = _dac_total_start.elapsed();
     let z_q = quantizer_post_module_transformer(&z_q, &codec, "quantizer.post_module", 1024, 16, 8);
+    let _phase1b_time = _dac_total_start.elapsed();
     // Quantizer upsample (CPU)
     let z_q = quantizer_upsample(&z_q, &codec, 1024);
+    let _phase1_time = _dac_total_start.elapsed();
 
-    // ===== Phase 2: GPU Decoder =====
-    // Helper: GPU f16 causal_conv1d using kernel-slice decomposition
-    // Returns (output GPU buffer [out_ch, out_len] as f16, out_len)
-    let gpu_conv1d_f16 = |input_f16: &[f16], _channels: usize, length: usize,
-                          weight_name: &str, bias_name: &str,
-                          out_ch: usize, in_ch: usize, kernel_size: usize,
-                          dilation: usize| -> (metal::Buffer, usize) {
+    // ===== Phase 2: GPU-Resident Decoder (single command buffer) =====
+    // All weights are pre-cached in DacGpuCache. All intermediate buffers are allocated
+    // up front. ONE command buffer encodes the entire decoder pipeline. ONE GPU sync at the end.
+
+    // Helper: compute causal conv1d output length (same formula as the old gpu_conv1d_f16 closure)
+    let conv1d_out_len = |length: usize, kernel_size: usize, dilation: usize| -> (usize, usize, usize) {
         let effective_ks = (kernel_size - 1) * dilation + 1;
-        let padding = effective_ks - 1;  // stride=1 for all DAC conv1d
-
-        // Extra padding (same logic as causal_conv1d)
+        let padding = effective_ks - 1; // causal: full left padding
         let n_frames_f = (length as f64 - kernel_size as f64 + padding as f64) / 1.0 + 1.0;
         let ideal_length = ((n_frames_f.ceil() as usize) - 1) * 1 + (kernel_size - padding);
         let extra_padding = if ideal_length > length { ideal_length - length } else { 0 };
-
         let pad_left = padding;
-        let pad_right = extra_padding;
-        let padded_len = length + pad_left + pad_right;
+        let padded_len = length + pad_left + extra_padding;
         let out_len = (padded_len - effective_ks) / 1 + 1;
-
-        if kernel_size == 1 {
-            // Pointwise: output[out_ch, out_len] = weight[out_ch, in_ch] @ input[in_ch, length]
-            let (weight_f32, _) = codec.load_flat(weight_name);
-            let weight_f16: Vec<f16> = Vec::from_f32_slice(&weight_f32);
-            let w_buf = gpu.upload_f16(&weight_f16);
-            let in_buf = gpu.upload_f16(input_f16);
-            let out_buf = gpu.new_f16_buffer_zeroed(out_ch * length);
-
-            let cmd = queue.new_command_buffer();
-            gpu.encode_f16_gemm_nn(cmd, &w_buf, &in_buf, 0, &out_buf,
-                                   out_ch as u32, in_ch as u32, length as u32, length as u32);
-            let bias_f32 = codec.load_1d(bias_name);
-            if !bias_f32.is_empty() {
-                let bias_f16: Vec<f16> = Vec::from_f32_slice(&bias_f32);
-                let bias_buf = gpu.upload_f16(&bias_f16);
-                gpu.encode_f16_bias_add(cmd, &out_buf, &bias_buf, out_ch as u32, length as u32);
-            }
-            cmd.commit();
-            cmd.wait_until_completed();
-            (out_buf, length)
-        } else {
-            // Kernel-slice: pad input, extract weight slices, dispatch kernel_size GEMMs
-            let mut padded_f16 = vec![f16::ZERO; in_ch * padded_len];
-            for c in 0..in_ch {
-                padded_f16[c * padded_len + pad_left..c * padded_len + pad_left + length]
-                    .copy_from_slice(&input_f16[c * length..(c + 1) * length]);
-            }
-            let padded_buf = gpu.upload_f16(&padded_f16);
-
-            // Extract per-tap weight slices: W_k[out_ch, in_ch]
-            let (weight_f32, _) = codec.load_flat(weight_name);
-            let mut w_bufs = Vec::new();
-            for k in 0..kernel_size {
-                let mut slice = vec![0.0f32; out_ch * in_ch];
-                for oc in 0..out_ch {
-                    for ic in 0..in_ch {
-                        slice[oc * in_ch + ic] = weight_f32[oc * in_ch * kernel_size + ic * kernel_size + k];
-                    }
-                }
-                let slice_f16: Vec<f16> = Vec::from_f32_slice(&slice);
-                w_bufs.push(gpu.upload_f16(&slice_f16));
-            }
-
-            let out_buf = gpu.new_f16_buffer_zeroed(out_ch * out_len);
-
-            let cmd = queue.new_command_buffer();
-            for k in 0..kernel_size {
-                let shift = k * dilation;
-                let b_offset = (shift * 2) as u64;  // byte offset (f16 = 2 bytes)
-                gpu.encode_f16_gemm_nn(cmd, &w_bufs[k], &padded_buf, b_offset, &out_buf,
-                                       out_ch as u32, in_ch as u32, out_len as u32, padded_len as u32);
-            }
-            let bias_f32 = codec.load_1d(bias_name);
-            if !bias_f32.is_empty() {
-                let bias_f16: Vec<f16> = Vec::from_f32_slice(&bias_f32);
-                let bias_buf = gpu.upload_f16(&bias_f16);
-                gpu.encode_f16_bias_add(cmd, &out_buf, &bias_buf, out_ch as u32, out_len as u32);
-            }
-            cmd.commit();
-            cmd.wait_until_completed();
-            (out_buf, out_len)
-        }
+        (pad_left, padded_len, out_len)
     };
 
-    // Helper: GPU f16 snake activation
-    let gpu_snake_f16 = |input_buf: &metal::Buffer, alpha_name: &str,
-                         channels: usize, length: usize| -> metal::Buffer {
-        let alpha_f32 = codec.load_1d(alpha_name);
-        let alpha_f16: Vec<f16> = Vec::from_f32_slice(&alpha_f32);
-        let alpha_buf = gpu.upload_f16(&alpha_f16);
-        let out_buf = gpu.new_f16_buffer_zeroed(channels * length);
-        let cmd = queue.new_command_buffer();
-        gpu.encode_f16_snake(cmd, input_buf, &alpha_buf, &out_buf, channels as u32, length as u32);
-        cmd.commit();
-        cmd.wait_until_completed();
-        out_buf
-    };
-
-    // Convert z_q to f16 and start GPU decoder
+    // Convert z_q to f16 and upload
     let z_q_f16: Vec<f16> = Vec::from_f32_slice(&z_q.data);
-    let mut cur_channels = z_q.d1;  // 1024
-    let mut cur_len = z_q.d2;
+    let z_q_buf = gpu.upload_f16(&z_q_f16);
+    let t_val = z_q.d2; // temporal dimension
 
-    // Initial conv: [1024 -> 1536, k=7]
-    let (mut dx_buf, new_len) = gpu_conv1d_f16(&z_q_f16, cur_channels, cur_len,
-        "decoder.model.0.conv.weight", "decoder.model.0.conv.bias",
-        1536, 1024, 7, 1);
-    cur_channels = 1536;
-    cur_len = new_len;
+    // Create single command buffer for entire decoder
+    let cmd = queue.new_command_buffer();
 
-    // 4 decoder blocks
+    // --- Initial conv [1024, T] → [1536, T] (k=7, stride=1, dilation=1) ---
+    let (init_pad_left, init_padded_len, init_out_len) = conv1d_out_len(t_val, 7, 1);
+    let init_padded_buf = gpu.new_f16_buffer_zeroed(1024 * init_padded_len);
+    gpu.encode_f16_causal_pad(cmd, &z_q_buf, &init_padded_buf, 1024, t_val as u32, init_padded_len as u32, init_pad_left as u32);
+    let init_out_buf = gpu.new_f16_buffer_zeroed(1536 * init_out_len);
+    for k in 0..7usize {
+        let a_offset = (k * 1536 * 1024 * 2) as u64;
+        let b_offset = (k * 2) as u64; // dilation=1
+        gpu.encode_f16_gemm_nn_a_offset(cmd, &dac_cache.initial_conv_weight, a_offset,
+                                        &init_padded_buf, b_offset, &init_out_buf,
+                                        1536, 1024, init_out_len as u32, init_padded_len as u32);
+    }
+    gpu.encode_f16_bias_add(cmd, &init_out_buf, &dac_cache.initial_conv_bias, 1536, init_out_len as u32);
+
+    let mut cur_buf = init_out_buf;
+    let mut cur_ch: usize = 1536;
+    let mut cur_len: usize = init_out_len;
+
+    // --- 4 Decoder blocks ---
     let block_configs: [(usize, usize, usize); 4] = [
         (1536, 768, 8),
         (768, 384, 8),
         (384, 192, 4),
         (192, 96, 2),
     ];
-    for (i, (in_dim, out_dim_b, stride)) in block_configs.iter().enumerate() {
-        let prefix = format!("decoder.model.{}", i + 1);
 
-        // Snake activation (GPU)
-        let snake_buf = gpu_snake_f16(&dx_buf, &format!("{}.block.0.alpha", prefix),
-                                      *in_dim, cur_len);
+    for (block_idx, &(in_dim, out_dim, stride)) in block_configs.iter().enumerate() {
+        // Snake activation
+        let snake_out = gpu.new_f16_buffer_zeroed(in_dim * cur_len);
+        gpu.encode_f16_snake(cmd, &cur_buf, &dac_cache.block_snake_alpha[block_idx],
+                             &snake_out, in_dim as u32, cur_len as u32);
 
-        // ConvTranspose1d (GPU -- GEMM + col2im, no CPU round-trip)
+        // ConvTranspose1d (GEMM + col2im using pre-cached weights)
         let kernel_size_ct = 2 * stride;
-        let out_len_ct = cur_len * stride;  // effective output after causal unpad
-        let in_ch = *in_dim;
-        let out_ch_ks = *out_dim_b * kernel_size_ct;
+        let out_len_ct = cur_len * stride;
+        let out_ch_ks = out_dim * kernel_size_ct;
 
-        // Use pre-cached transposed weight + bias GPU buffers (Area 51)
-        let (ref w_buf, ref bias_buf) = dac_cache.ct_buffers[i];
-
-        // GEMM: weight_t[out_ch*ks, in_ch] @ snake[in_ch, in_len] -> gemm_out[out_ch*ks, in_len]
+        let (ref ct_w_buf, ref ct_bias_buf) = dac_cache.ct_buffers[block_idx];
         let gemm_out_buf = gpu.new_f16_buffer_zeroed(out_ch_ks * cur_len);
         let ct_out_buf = gpu.device.new_buffer(
-            (*out_dim_b * out_len_ct * 2) as u64,
+            (out_dim * out_len_ct * 2) as u64,
             metal::MTLResourceOptions::StorageModeShared,
         );
+        gpu.encode_f16_gemm_nn(cmd, ct_w_buf, &snake_out, 0, &gemm_out_buf,
+                               out_ch_ks as u32, in_dim as u32, cur_len as u32, cur_len as u32);
+        gpu.encode_f16_ct_col2im(cmd, &gemm_out_buf, ct_bias_buf, &ct_out_buf,
+                                  out_dim as u32, kernel_size_ct as u32,
+                                  stride as u32, cur_len as u32, out_len_ct as u32);
 
-        let cmd = queue.new_command_buffer();
-        gpu.encode_f16_gemm_nn(cmd, &w_buf, &snake_buf, 0, &gemm_out_buf,
-                               out_ch_ks as u32, in_ch as u32, cur_len as u32, cur_len as u32);
-        gpu.encode_f16_ct_col2im(cmd, &gemm_out_buf, &bias_buf, &ct_out_buf,
-                                  *out_dim_b as u32, kernel_size_ct as u32,
-                                  *stride as u32, cur_len as u32, out_len_ct as u32);
-        cmd.commit();
-        cmd.wait_until_completed();
-
-        cur_channels = *out_dim_b;
+        cur_buf = ct_out_buf;
+        cur_ch = out_dim;
         cur_len = out_len_ct;
-        dx_buf = ct_out_buf;
 
         // 3 residual units (dilations 1, 3, 9)
-        for (ru_idx, dilation) in [1usize, 3, 9].iter().enumerate() {
-            let ru_prefix = format!("{}.block.{}", prefix, ru_idx + 2);
+        for (ru_idx, &dilation) in [1usize, 3, 9].iter().enumerate() {
+            let flat_idx = block_idx * 3 + ru_idx;
+            let saved_buf = cur_buf.clone(); // Metal buffers are refcounted
+            let saved_len = cur_len;
 
-            // Save input for residual add
-            let input_f16 = gpu.read_f16_raw(&dx_buf, cur_channels * cur_len);
+            // Snake1
+            let snake1_out = gpu.new_f16_buffer_zeroed(cur_ch * cur_len);
+            gpu.encode_f16_snake(cmd, &cur_buf, &dac_cache.ru_snake1_alpha[flat_idx],
+                                 &snake1_out, cur_ch as u32, cur_len as u32);
 
-            // Snake -> conv1d(k=7, dilation=d)
-            let snake1_buf = gpu_snake_f16(&dx_buf, &format!("{}.block.0.alpha", ru_prefix),
-                                           cur_channels, cur_len);
-            let snake1_f16 = gpu.read_f16_raw(&snake1_buf, cur_channels * cur_len);
-            let (conv1_buf, conv1_len) = gpu_conv1d_f16(&snake1_f16, cur_channels, cur_len,
-                &format!("{}.block.1.conv.weight", ru_prefix),
-                &format!("{}.block.1.conv.bias", ru_prefix),
-                cur_channels, cur_channels, 7, *dilation);
-
-            // Snake -> conv1d(k=1)
-            let snake2_buf = gpu_snake_f16(&conv1_buf, &format!("{}.block.2.alpha", ru_prefix),
-                                           cur_channels, conv1_len);
-            let snake2_f16 = gpu.read_f16_raw(&snake2_buf, cur_channels * conv1_len);
-            let (conv2_buf, conv2_len) = gpu_conv1d_f16(&snake2_f16, cur_channels, conv1_len,
-                &format!("{}.block.3.conv.weight", ru_prefix),
-                &format!("{}.block.3.conv.bias", ru_prefix),
-                cur_channels, cur_channels, 1, 1);
-
-            // Residual add: conv2_out += input
-            // Handle potential length difference (same logic as residual_unit_gpu)
-            if conv2_len < cur_len {
-                // Input is longer, use first conv2_len elements from each channel
-                let mut trimmed_input_f16 = vec![f16::ZERO; cur_channels * conv2_len];
-                for c in 0..cur_channels {
-                    trimmed_input_f16[c * conv2_len..(c + 1) * conv2_len]
-                        .copy_from_slice(&input_f16[c * cur_len..c * cur_len + conv2_len]);
-                }
-                let input_trimmed_buf = gpu.upload_f16(&trimmed_input_f16);
-                let cmd = queue.new_command_buffer();
-                gpu.encode_f16_residual_add(cmd, &conv2_buf, &input_trimmed_buf, (cur_channels * conv2_len) as u32);
-                cmd.commit();
-                cmd.wait_until_completed();
-            } else {
-                let input_buf_for_res = gpu.upload_f16(&input_f16);
-                let cmd = queue.new_command_buffer();
-                gpu.encode_f16_residual_add(cmd, &conv2_buf, &input_buf_for_res, (cur_channels * conv2_len) as u32);
-                cmd.commit();
-                cmd.wait_until_completed();
+            // Conv1d k=7, dilated — all on GPU, no CPU padding
+            let (pad_left, padded_len, out_len) = conv1d_out_len(cur_len, 7, dilation);
+            let padded_buf = gpu.new_f16_buffer_zeroed(cur_ch * padded_len);
+            gpu.encode_f16_causal_pad(cmd, &snake1_out, &padded_buf,
+                                      cur_ch as u32, cur_len as u32, padded_len as u32, pad_left as u32);
+            let conv1_out = gpu.new_f16_buffer_zeroed(cur_ch * out_len);
+            for k in 0..7usize {
+                let a_offset = (k * cur_ch * cur_ch * 2) as u64;
+                let b_offset = (k * dilation * 2) as u64;
+                gpu.encode_f16_gemm_nn_a_offset(cmd, &dac_cache.ru_conv1_weight[flat_idx], a_offset,
+                                                &padded_buf, b_offset, &conv1_out,
+                                                cur_ch as u32, cur_ch as u32, out_len as u32, padded_len as u32);
             }
+            gpu.encode_f16_bias_add(cmd, &conv1_out, &dac_cache.ru_conv1_bias[flat_idx],
+                                    cur_ch as u32, out_len as u32);
 
-            dx_buf = conv2_buf;
-            cur_len = conv2_len;
+            // Snake2
+            let snake2_out = gpu.new_f16_buffer_zeroed(cur_ch * out_len);
+            gpu.encode_f16_snake(cmd, &conv1_out, &dac_cache.ru_snake2_alpha[flat_idx],
+                                 &snake2_out, cur_ch as u32, out_len as u32);
+
+            // Conv1d k=1 (pointwise)
+            let conv2_out = gpu.new_f16_buffer_zeroed(cur_ch * out_len);
+            gpu.encode_f16_gemm_nn(cmd, &dac_cache.ru_conv2_weight[flat_idx], &snake2_out, 0, &conv2_out,
+                                   cur_ch as u32, cur_ch as u32, out_len as u32, out_len as u32);
+            gpu.encode_f16_bias_add(cmd, &conv2_out, &dac_cache.ru_conv2_bias[flat_idx],
+                                    cur_ch as u32, out_len as u32);
+
+            // Residual add: conv2_out += saved_input
+            // For stride=1 conv with causal padding, out_len should equal saved_len.
+            // Use min to handle any edge-case mismatch safely.
+            let res_len = out_len.min(saved_len);
+            gpu.encode_f16_residual_add(cmd, &conv2_out, &saved_buf, (cur_ch * res_len) as u32);
+
+            cur_buf = conv2_out;
+            cur_len = out_len;
         }
     }
 
-    // Final: Snake -> Conv1d(k=7, 96->1) -> Tanh
-    let final_snake_buf = gpu_snake_f16(&dx_buf, "decoder.model.5.alpha", cur_channels, cur_len);
-    let final_snake_f16 = gpu.read_f16_raw(&final_snake_buf, cur_channels * cur_len);
-    let (final_conv_buf, final_len) = gpu_conv1d_f16(&final_snake_f16, cur_channels, cur_len,
-        "decoder.model.6.conv.weight", "decoder.model.6.conv.bias",
-        1, 96, 7, 1);
+    // --- Final: Snake → Conv1d(k=7, 96→1) → Tanh ---
+    let final_snake_out = gpu.new_f16_buffer_zeroed(cur_ch * cur_len);
+    gpu.encode_f16_snake(cmd, &cur_buf, &dac_cache.final_snake_alpha,
+                         &final_snake_out, cur_ch as u32, cur_len as u32);
 
-    // Tanh: f16 -> f32
-    let out_f32_buf = gpu.device.new_buffer((final_len * 4) as u64, metal::MTLResourceOptions::StorageModeShared);
-    let cmd = queue.new_command_buffer();
-    gpu.encode_f16_tanh(cmd, &final_conv_buf, &out_f32_buf, final_len as u32);
+    let (final_pad_left, final_padded_len, final_out_len) = conv1d_out_len(cur_len, 7, 1);
+    let final_padded_buf = gpu.new_f16_buffer_zeroed(cur_ch * final_padded_len);
+    gpu.encode_f16_causal_pad(cmd, &final_snake_out, &final_padded_buf,
+                              cur_ch as u32, cur_len as u32, final_padded_len as u32, final_pad_left as u32);
+    let final_conv_out = gpu.new_f16_buffer_zeroed(1 * final_out_len);
+    for k in 0..7usize {
+        let a_offset = (k * 1 * cur_ch * 2) as u64;
+        let b_offset = (k * 2) as u64; // dilation=1
+        gpu.encode_f16_gemm_nn_a_offset(cmd, &dac_cache.final_conv_weight, a_offset,
+                                        &final_padded_buf, b_offset, &final_conv_out,
+                                        1, cur_ch as u32, final_out_len as u32, final_padded_len as u32);
+    }
+    gpu.encode_f16_bias_add(cmd, &final_conv_out, &dac_cache.final_conv_bias, 1, final_out_len as u32);
+
+    // Tanh: f16 → f32
+    let out_f32_buf = gpu.device.new_buffer((final_out_len * 4) as u64, metal::MTLResourceOptions::StorageModeShared);
+    gpu.encode_f16_tanh(cmd, &final_conv_out, &out_f32_buf, final_out_len as u32);
+
+    // === Single GPU sync for entire decoder ===
     cmd.commit();
     cmd.wait_until_completed();
 
     // Read f32 output
     let ptr = out_f32_buf.contents() as *const f32;
-    unsafe { std::slice::from_raw_parts(ptr, final_len) }.to_vec()
+    let result = unsafe { std::slice::from_raw_parts(ptr, final_out_len) }.to_vec();
+
+    let _total_time = _dac_total_start.elapsed();
+    eprintln!("  DAC[T={}]: codebook={:.1}ms transformer={:.1}ms upsample={:.1}ms decoder={:.1}ms total={:.1}ms",
+        t_len,
+        _phase1a_time.as_secs_f64() * 1000.0,
+        (_phase1b_time - _phase1a_time).as_secs_f64() * 1000.0,
+        (_phase1_time - _phase1b_time).as_secs_f64() * 1000.0,
+        (_total_time - _phase1_time).as_secs_f64() * 1000.0,
+        _total_time.as_secs_f64() * 1000.0,
+    );
+
+    result
 }
 
 /// DAC decode: convert codebook indices to audio samples (GPU-accelerated version).
