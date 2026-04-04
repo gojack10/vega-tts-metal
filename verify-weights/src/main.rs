@@ -12165,12 +12165,12 @@ fn sanitize_for_speech(text: &str) -> String {
 fn chunk_text(text: &str) -> Vec<String> {
     // Split into paragraphs on newlines first, then split sentences within each paragraph.
     // Newline boundaries are always preserved as chunk boundaries (they produce pauses).
+    // Quote-aware: don't split on sentence-ending punctuation inside quoted strings.
     let mut paragraphs: Vec<Vec<String>> = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            // Empty line = paragraph break, push empty marker
             paragraphs.push(Vec::new());
             continue;
         }
@@ -12178,21 +12178,45 @@ fn chunk_text(text: &str) -> Vec<String> {
         let mut sentences: Vec<String> = Vec::new();
         let mut current = String::new();
         let chars: Vec<char> = trimmed.chars().collect();
+        let mut in_quote = false;
         let mut i = 0;
         while i < chars.len() {
             current.push(chars[i]);
-            if (chars[i] == '.' || chars[i] == '!' || chars[i] == '?')
-                && (i + 1 >= chars.len() || chars[i + 1] == ' ' || chars[i + 1] == '"'
-                    || chars[i + 1] == '\'')
-            {
-                if i + 1 < chars.len() && chars[i + 1] == ' ' {
-                    i += 1;
+
+            // Track quote context (double quotes only — single quotes are ambiguous with apostrophes)
+            if chars[i] == '"' {
+                in_quote = !in_quote;
+            }
+
+            // Split on sentence-ending punctuation, but only outside quotes.
+            // Allow ." and ?' etc. to close the quote before splitting.
+            if (chars[i] == '.' || chars[i] == '!' || chars[i] == '?') && !in_quote {
+                let next = if i + 1 < chars.len() { Some(chars[i + 1]) } else { None };
+                let should_split = match next {
+                    None => true,
+                    Some(' ') => true,
+                    Some('"') | Some('\'') => true,
+                    _ => false,
+                };
+                if should_split {
+                    // Consume trailing closing quote so it stays with this chunk
+                    if let Some('"') | Some('\'') = next {
+                        i += 1;
+                        current.push(chars[i]);
+                        in_quote = false; // quote closed
+                        // Also consume trailing space after the closing quote
+                        if i + 1 < chars.len() && chars[i + 1] == ' ' {
+                            i += 1;
+                        }
+                    } else if let Some(' ') = next {
+                        i += 1; // consume trailing space
+                    }
+                    let t = current.trim().to_string();
+                    if !t.is_empty() {
+                        sentences.push(t);
+                    }
+                    current.clear();
                 }
-                let t = current.trim().to_string();
-                if !t.is_empty() {
-                    sentences.push(t);
-                }
-                current.clear();
             }
             i += 1;
         }
@@ -13074,6 +13098,8 @@ fn run_generate(config: &GenerateConfig) {
     assert_eq!(ref_shape[0], NUM_CODEBOOKS, "Expected {} codebooks, got {}", NUM_CODEBOOKS, ref_shape[0]);
     let ref_t_len = ref_shape[1];
     let ref_codes_raw: Vec<i64> = ref_codes_nd.into_raw_vec();
+    // Extract reference semantic codes (codebook 0) for leak detection
+    let ref_semantic_codes: Vec<i64> = (0..ref_t_len).map(|t| ref_codes_raw[0 * ref_t_len + t]).collect();
 
     let sanitized_text = sanitize_for_speech(&config.text);
     println!("\nSanitized text ({} chars -> {} chars):\n{}", config.text.len(), sanitized_text.len(), sanitized_text);
@@ -13565,11 +13591,14 @@ fn run_generate(config: &GenerateConfig) {
             println!("  [DEBUG-TOKENS] chunk {}: {} text tokens, ids: {:?}", chunk_idx + 1, text_len, &text_tokens);
             elem_text_len.push(text_len);
 
-            let chunk_max_tokens = (chunk_text.len() as f64 * 4.0).max(50.0) as usize;
+            let chunk_max_tokens = (chunk_text.len() as f64 * 2.5).max(50.0) as usize;
             elem_effective_max.push(chunk_max_tokens.min(config.max_tokens));
-            // Suppress <im_end> until enough tokens to cover the text (~1.2 tokens/char).
+            // Suppress <im_end> until enough tokens to cover the text (~1.0 tokens/char).
             let min_toks = (chunk_text.len() as f64 * 1.2).max(10.0) as usize;
             elem_min_tokens.push(min_toks);
+            let truncated_text: String = if chunk_text.len() > 60 { format!("{}...", &chunk_text[..57]) } else { chunk_text.to_string() };
+            println!("  [DIAG] chunk={} chars={} min_tokens={} max_tokens={} text=\"{}\"",
+                chunk_idx + 1, chunk_text.len(), min_toks, chunk_max_tokens.min(config.max_tokens), truncated_text);
 
             let mut x_text = Array2::<f32>::zeros((text_len, DIM));
             for (t, &token_id) in text_tokens.iter().enumerate() {
@@ -13968,6 +13997,16 @@ fn run_generate(config: &GenerateConfig) {
                     elem_last_hidden[active_elems[3]] = h3;
                 }
                 3 => { steps_at_b3 += 1;
+                    // Map active element indices to their correct KV caches.
+                    // When batch degrades 4→3, active_elems may be e.g. [1,2,3],
+                    // so we must pass the KV caches that match each element.
+                    let (kv0, kv1, kv2) = match (active_elems[0], active_elems[1], active_elems[2]) {
+                        (0, 1, 2) => (&mut slow_kv_caches, &mut slow_kv_caches_1, &mut slow_kv_caches_2),
+                        (0, 1, 3) => (&mut slow_kv_caches, &mut slow_kv_caches_1, &mut slow_kv_caches_3),
+                        (0, 2, 3) => (&mut slow_kv_caches, &mut slow_kv_caches_2, &mut slow_kv_caches_3),
+                        (1, 2, 3) => (&mut slow_kv_caches_1, &mut slow_kv_caches_2, &mut slow_kv_caches_3),
+                        _ => unreachable!("invalid active_elems for B=3: {:?}", active_elems),
+                    };
                     let (h0, h1, h2) = run_slow_decode_all_layers_gpu_batch3(
                         &gpu,
                         &new_embeddings[active_elems[0]],
@@ -13975,7 +14014,7 @@ fn run_generate(config: &GenerateConfig) {
                         &new_embeddings[active_elems[2]],
                         &gpu_layers,
                         &freqs_per_elem[0], &freqs_per_elem[1], &freqs_per_elem[2],
-                        &mut slow_kv_caches, &mut slow_kv_caches_1, &mut slow_kv_caches_2,
+                        kv0, kv1, kv2,
                         &slow_batch3_scratch, step,
                     );
                     elem_last_hidden[active_elems[0]] = h0;
@@ -14154,6 +14193,47 @@ fn run_generate(config: &GenerateConfig) {
                 let distinct: std::collections::HashSet<usize> = semantic_token_ids.iter().copied().collect();
                 println!("  [DEBUG] Chunk {} token stats: {} total, {} unique-transitions, {} consecutive-repeats, {} distinct IDs",
                     chunk_idx + 1, semantic_token_ids.len(), unique_count, repeat_count, distinct.len());
+            }
+
+            // [DIAG] Completion summary: reason, ratio, cap info
+            {
+                let reason = if chunk_tokens >= elem_effective_max[elem] {
+                    "MAX_CAP"
+                } else if semantic_token_ids.last() == Some(&tokenizer.im_end_id) {
+                    "im_end"
+                } else {
+                    "repeat_bail"
+                };
+                let ratio = if chunk_text.len() > 0 { chunk_tokens as f64 / chunk_text.len() as f64 } else { 0.0 };
+                println!("  [DIAG] chunk={} DONE reason={} tokens={} chars={} ratio={:.2} min={} max={}",
+                    chunk_idx + 1, reason, chunk_tokens, chunk_text.len(), ratio,
+                    elem_min_tokens[elem], elem_effective_max[elem]);
+            }
+
+            // [DIAG] Reference leak detection: compare first generated semantic codes against reference
+            {
+                let gen_semantic_codes: Vec<i64> = semantic_token_ids.iter()
+                    .filter(|&&t| t >= tokenizer.semantic_begin_id && t <= tokenizer.semantic_begin_id + 4095)
+                    .map(|&t| (t - tokenizer.semantic_begin_id) as i64)
+                    .collect();
+                let check_len = gen_semantic_codes.len().min(ref_semantic_codes.len()).min(30);
+                let mut prefix_match = 0usize;
+                for i in 0..check_len {
+                    if gen_semantic_codes[i] == ref_semantic_codes[i] {
+                        prefix_match += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Also count total overlapping codes in first 30
+                let ref_set: std::collections::HashSet<i64> = ref_semantic_codes.iter().copied().collect();
+                let overlap = gen_semantic_codes.iter().take(30).filter(|c| ref_set.contains(c)).count();
+                if prefix_match > 3 || overlap > 15 {
+                    println!("  [DIAG] *** REF LEAK WARNING *** chunk={} prefix_match={} overlap_30={}/{}",
+                        chunk_idx + 1, prefix_match, overlap, gen_semantic_codes.len().min(30));
+                }
+                println!("  [DIAG] chunk={} ref_leak_check: prefix_match={} overlap_in_first_30={} gen_semantic_count={}",
+                    chunk_idx + 1, prefix_match, overlap, gen_semantic_codes.len());
             }
 
             if config.dump_chunks {
@@ -14403,6 +14483,7 @@ fn run_stream(config: &GenerateConfig) {
     assert_eq!(ref_shape[0], NUM_CODEBOOKS, "Expected {} codebooks, got {}", NUM_CODEBOOKS, ref_shape[0]);
     let ref_t_len = ref_shape[1];
     let ref_codes_raw: Vec<i64> = ref_codes_nd.into_raw_vec();
+    let ref_semantic_codes: Vec<i64> = (0..ref_t_len).map(|t| ref_codes_raw[0 * ref_t_len + t]).collect();
 
     // ========== STEP 2.5: SANITIZE + CHUNK TEXT ==========
     let sanitized_text = sanitize_for_speech(&config.text);
@@ -14896,8 +14977,13 @@ fn run_stream(config: &GenerateConfig) {
         let min_tokens = (chunk_text_str.len() as f64 * 1.2).max(10.0) as usize;
         let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
-        let chunk_max_tokens = (chunk_text_str.len() as f64 * 1.5).max(50.0) as usize;
+        let chunk_max_tokens = (chunk_text_str.len() as f64 * 2.5).max(50.0) as usize;
         let effective_max = chunk_max_tokens.min(config.max_tokens);
+        {
+            let truncated: String = if chunk_text_str.len() > 60 { format!("{}...", &chunk_text_str[..57]) } else { chunk_text_str.to_string() };
+            println!("  [DIAG] chunk={} chars={} min_tokens={} max_tokens={} text=\"{}\"",
+                chunk_idx + 1, chunk_text_str.len(), min_tokens, effective_max, truncated);
+        }
 
         let gen_start = Instant::now();
         let mut reached_end = false;
@@ -15042,6 +15128,38 @@ fn run_stream(config: &GenerateConfig) {
         total_tokens += chunk_tokens;
         println!("  Decode: {} tokens in {:.0}ms ({:.0}ms/tok)", chunk_tokens, gen_ms,
             if chunk_tokens > 0 { gen_ms / chunk_tokens as f64 } else { 0.0 });
+
+        // [DIAG] Completion summary
+        {
+            let reason = if !reached_end { "MAX_CAP" } else if prev_tokens_2d[0].last() == Some(&tokenizer.im_end_id) { "im_end" } else { "repeat_bail" };
+            let ratio = if chunk_text_str.len() > 0 { chunk_tokens as f64 / chunk_text_str.len() as f64 } else { 0.0 };
+            println!("  [DIAG] chunk={} DONE reason={} tokens={} chars={} ratio={:.2} min={} max={}",
+                chunk_idx + 1, reason, chunk_tokens, chunk_text_str.len(), ratio, min_tokens, effective_max);
+        }
+        // [DIAG] Reference leak detection
+        {
+            let gen_semantic_codes: Vec<i64> = prev_tokens_2d[0].iter()
+                .filter(|&&t| t >= tokenizer.semantic_begin_id && t <= tokenizer.semantic_begin_id + 4095)
+                .map(|&t| (t - tokenizer.semantic_begin_id) as i64)
+                .collect();
+            let check_len = gen_semantic_codes.len().min(ref_semantic_codes.len()).min(30);
+            let mut prefix_match = 0usize;
+            for i in 0..check_len {
+                if gen_semantic_codes[i] == ref_semantic_codes[i] {
+                    prefix_match += 1;
+                } else {
+                    break;
+                }
+            }
+            let ref_set: std::collections::HashSet<i64> = ref_semantic_codes.iter().copied().collect();
+            let overlap = gen_semantic_codes.iter().take(30).filter(|c| ref_set.contains(c)).count();
+            if prefix_match > 3 || overlap > 15 {
+                println!("  [DIAG] *** REF LEAK WARNING *** chunk={} prefix_match={} overlap_30={}/{}",
+                    chunk_idx + 1, prefix_match, overlap, gen_semantic_codes.len().min(30));
+            }
+            println!("  [DIAG] chunk={} ref_leak_check: prefix_match={} overlap_in_first_30={} gen_semantic_count={}",
+                chunk_idx + 1, prefix_match, overlap, gen_semantic_codes.len());
+        }
 
         if chunk_codes.is_empty() {
             println!("  WARNING: No codes generated for this chunk!");
