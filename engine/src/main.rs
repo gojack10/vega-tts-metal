@@ -16298,7 +16298,7 @@ fn main() {
             }
             _ => {
                 eprintln!("Unknown arg: {}", args[i]);
-                eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate|stream]");
+                eprintln!("Usage: engine [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate|stream]");
                 eprintln!("       [--text TEXT] [--output FILE] [--reference-codes FILE]");
                 eprintln!("       [--checkpoint-dir DIR] [--max-tokens N] [--temperature F]");
                 eprintln!("       [--top-k N] [--top-p F] [--seed N] [--dump-chunks]");

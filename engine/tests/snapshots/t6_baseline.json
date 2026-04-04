@@ -1,0 +1,15 @@
+{
+  "description": "T6 DAC correctness baseline captured 2026-04-04",
+  "steps": {
+    "pre_post_module": { "max_diff": 9.536743e-7, "tol": 1e-4 },
+    "post_post_module": { "max_diff": 3.814697e-6, "tol": 5e-4 },
+    "post_quantizer_decode": { "max_diff": 5.379915e-3, "tol": 1e-2 },
+    "post_initial_conv": { "max_diff": 2.327919e-3, "tol": 5e-3 },
+    "post_block_0": { "max_diff": 1.440883e-3, "tol": 1e-1 },
+    "post_block_1": { "max_diff": 4.920363e-3, "tol": 1e-1 },
+    "post_block_2": { "max_diff": 9.551644e-3, "tol": 1e-1 },
+    "post_block_3": { "max_diff": 5.390644e-4, "tol": 1e-1 },
+    "final_audio": { "max_diff": 1.637042e-4, "tol": 1e-2 }
+  },
+  "result": "PASS"
+}

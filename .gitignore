@@ -115,11 +115,11 @@ asr-label*
 
 # Rust Engine
 # -----------
-verify-weights/target/
-verify-weights/output.wav
-verify-weights/debug-chunks.txt
-verify-weights/ref_cache.bin
-verify-weights/tokids.txt
+engine/target/
+engine/output.wav
+engine/debug-chunks.txt
+engine/ref_cache.bin
+engine/tokids.txt
 
 # Exported Weight Files
 # ---------------------

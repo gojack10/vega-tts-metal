@@ -1,0 +1,11 @@
+{
+  "description": "Generate mode baseline captured 2026-04-04",
+  "token_sequence": [152314, 152814, 155406, 155066, 153688, 154026, 152977, 155171, 152489, 152880, 154516, 155320, 153821, 151697, 154696, 152421, 154141, 152967, 152063, 153092, 152841, 154003, 152740, 155728, 153589, 155488, 154889, 152376, 153124, 154043, 155231, 152407, 153049, 153781, 151647],
+  "total_tokens": 34,
+  "num_chunks": 1,
+  "audio_samples": 69632,
+  "audio_duration_s": 1.6,
+  "audio_sha256": "54b0082b3926c3db507c4afccac58d66f1e6f121dff92d4a8e8e5d1bcdafb9cc",
+  "baseline_time_s": 3.8,
+  "speed_tolerance_pct": 30
+}

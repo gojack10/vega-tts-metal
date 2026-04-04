@@ -13,9 +13,9 @@ The SiftText tree **"Voice Pipeline"** has the full project context. Start at:
 Search SiftText with `ideation_search` query "Fish Speech" or "Next Steps" to find nodes.
 
 ## Repo Layout
-- `verify-weights/src/main.rs` — The entire Rust inference engine (~7000 lines)
-- `verify-weights/shaders/kernels.metal` — 13+ Metal compute shaders
-- `verify-weights/build.rs` — Links Apple Accelerate framework
+- `engine/src/main.rs` — The entire Rust inference engine (~7000 lines)
+- `engine/shaders/kernels.metal` — 13+ Metal compute shaders
+- `engine/build.rs` — Links Apple Accelerate framework
 - `tools/export_weights.py` — Exports PyTorch model to model.bin
 - `tools/export_codec.py` — Exports DAC codec to codec.bin
 - `export/` — Exported weight files (model.bin 1.64 GB, codec.bin 704 MB)
@@ -23,19 +23,19 @@ Search SiftText with `ideation_search` query "Fish Speech" or "Next Steps" to fi
 
 ## Build and Test
 ```bash
-cd verify-weights
+cd engine
 
 # Build
 cargo build --release
 
 # Correctness test (DAC decoder)
-./target/release/verify-weights --checkpoint-dir ../checkpoints/openaudio-s1-mini --mode t6
+./target/release/engine --checkpoint-dir ../checkpoints/openaudio-s1-mini --mode t6
 
 # Full generation (end-to-end timing)
-./target/release/verify-weights --checkpoint-dir ../checkpoints/openaudio-s1-mini --mode generate
+./target/release/engine --checkpoint-dir ../checkpoints/openaudio-s1-mini --mode generate
 
 # DAC benchmark (per-op breakdown)
-./target/release/verify-weights --checkpoint-dir ../checkpoints/openaudio-s1-mini --mode bench-dac
+./target/release/engine --checkpoint-dir ../checkpoints/openaudio-s1-mini --mode bench-dac
 ```
 
 ## Current Performance (2026-03-28)
