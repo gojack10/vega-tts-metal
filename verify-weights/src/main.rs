@@ -4341,6 +4341,7 @@ fn run_fast_decode_all_layers_gpu(
     // Optional output projection (for codebooks 1-9)
     output_norm_w: Option<&metal::Buffer>,
     output_w: Option<&metal::Buffer>,
+    skip_layer: Option<usize>,
 ) -> Vec<f32> {
     let fast_qkv_size = FAST_N_HEAD * FAST_HEAD_DIM + 2 * FAST_N_LOCAL_HEADS * FAST_HEAD_DIM;
     let q_size = FAST_N_HEAD * FAST_HEAD_DIM;
@@ -4356,6 +4357,9 @@ fn run_fast_decode_all_layers_gpu(
     let cmd = gpu.queue.new_command_buffer();
 
     for layer_idx in 0..N_FAST_LAYERS {
+        if skip_layer == Some(layer_idx) {
+            continue;
+        }
         let gw = &fast_gpu_layers[layer_idx];
         let kv_cache = &mut kv_caches[layer_idx];
         let kv_len = pos + 1;
@@ -4503,6 +4507,7 @@ fn run_fast_decode_all_layers_gpu_batch2(
     // Optional output projection (for codebooks 1-9)
     output_norm_w: Option<&metal::Buffer>,
     output_w: Option<&metal::Buffer>,
+    skip_layer: Option<usize>,
 ) -> Vec<f32> {
     let fast_qkv_size = FAST_N_HEAD * FAST_HEAD_DIM + 2 * FAST_N_LOCAL_HEADS * FAST_HEAD_DIM;
     let q_size = FAST_N_HEAD * FAST_HEAD_DIM;
@@ -4525,6 +4530,9 @@ fn run_fast_decode_all_layers_gpu_batch2(
     let cmd = gpu.queue.new_command_buffer();
 
     for layer_idx in 0..N_FAST_LAYERS {
+        if skip_layer == Some(layer_idx) {
+            continue;
+        }
         let gw = &fast_gpu_layers[layer_idx];
         let kv_cache_0 = &mut kv_caches_0[layer_idx];
         let kv_cache_1 = &mut kv_caches_1[layer_idx];
@@ -4714,6 +4722,7 @@ fn generate_codebooks_batch2(
     prev_tokens_2d_0: &[Vec<usize>],
     prev_tokens_2d_1: &[Vec<usize>],
     _decode_step: usize,
+    skip_layer: Option<usize>,
 ) -> (Vec<i64>, Vec<i64>) {
     let mut codebook_indices_0: Vec<i64> = Vec::with_capacity(active_codebooks);
     let mut codebook_indices_1: Vec<i64> = Vec::with_capacity(active_codebooks);
@@ -4731,6 +4740,7 @@ fn generate_codebooks_batch2(
         fast_kv_caches_0, fast_kv_caches_1,
         0, scratch,
         None, None,
+        skip_layer,
     );
 
     codebook_indices_0.push(codebook_0_val_0);
@@ -4750,6 +4760,7 @@ fn generate_codebooks_batch2(
             fast_kv_caches_0, fast_kv_caches_1,
             codebook_idx, scratch,
             Some(fast_norm_w_buf), Some(fast_output_buf),
+            skip_layer,
         );
 
         // Unpack logits: [logits0[FAST_LOGIT_SIZE], logits1[FAST_LOGIT_SIZE]]
@@ -4808,6 +4819,7 @@ fn run_fast_decode_all_layers_gpu_batch3(
     // Optional output projection (for codebooks 1-9)
     output_norm_w: Option<&metal::Buffer>,
     output_w: Option<&metal::Buffer>,
+    skip_layer: Option<usize>,
 ) -> Vec<f32> {
     let fast_qkv_size = FAST_N_HEAD * FAST_HEAD_DIM + 2 * FAST_N_LOCAL_HEADS * FAST_HEAD_DIM;
     let q_size = FAST_N_HEAD * FAST_HEAD_DIM;
@@ -4839,6 +4851,9 @@ fn run_fast_decode_all_layers_gpu_batch3(
     };
 
     for layer_idx in 0..N_FAST_LAYERS {
+        if skip_layer == Some(layer_idx) {
+            continue;
+        }
         let gw = &fast_gpu_layers[layer_idx];
         let kv_len = pos + 1;
 
@@ -5022,6 +5037,7 @@ fn generate_codebooks_batch3(
     prev_tokens_2d_1: &[Vec<usize>],
     prev_tokens_2d_2: &[Vec<usize>],
     _decode_step: usize,
+    skip_layer: Option<usize>,
 ) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
     let mut codebook_indices_0: Vec<i64> = Vec::with_capacity(active_codebooks);
     let mut codebook_indices_1: Vec<i64> = Vec::with_capacity(active_codebooks);
@@ -5041,6 +5057,7 @@ fn generate_codebooks_batch3(
         fast_kv_caches_0, fast_kv_caches_1, fast_kv_caches_2,
         0, scratch,
         None, None,
+        skip_layer,
     );
 
     codebook_indices_0.push(codebook_0_val_0);
@@ -5063,6 +5080,7 @@ fn generate_codebooks_batch3(
             fast_kv_caches_0, fast_kv_caches_1, fast_kv_caches_2,
             codebook_idx, scratch,
             Some(fast_norm_w_buf), Some(fast_output_buf),
+            skip_layer,
         );
 
         // Unpack logits: [logits0[FAST_LOGIT_SIZE], logits1[FAST_LOGIT_SIZE], logits2[FAST_LOGIT_SIZE]]
@@ -11077,6 +11095,8 @@ struct GenerateConfig {
     num_codebooks_override: usize,
     /// Path to a cached reference KV state file. If present and valid, skip reference prefill.
     ref_cache: Option<PathBuf>,
+    /// If set, skip this layer index in the fast AR transformer (for layer sensitivity testing).
+    fast_skip_layer: Option<usize>,
 }
 
 /// Split text into sentence chunks for independent generation.
@@ -12237,6 +12257,9 @@ fn dac_decode_cpu(all_codes: &[Vec<i64>], codec: &CodecBin) -> Vec<f32> {
 
 fn run_generate(config: &GenerateConfig) {
     println!("=== Generate Mode: End-to-end text-to-speech ===\n");
+    if let Some(skip) = config.fast_skip_layer {
+        println!("[Area 66] Fast AR layer sensitivity: skipping layer {}", skip);
+    }
     let total_start = Instant::now();
 
     // ========== STEP 1: TOKENIZER ==========
@@ -12956,6 +12979,7 @@ fn run_generate(config: &GenerateConfig) {
                         &elem_prev_tokens_2d[active_elems[1]],
                         &elem_prev_tokens_2d[active_elems[2]],
                         step,
+                        config.fast_skip_layer,
                     );
                     step_codebook_indices[active_elems[0]] = cb0;
                     step_codebook_indices[active_elems[1]] = cb1;
@@ -12980,6 +13004,7 @@ fn run_generate(config: &GenerateConfig) {
                         &elem_prev_tokens_2d[active_elems[0]],
                         &elem_prev_tokens_2d[active_elems[1]],
                         step,
+                        config.fast_skip_layer,
                     );
                     step_codebook_indices[active_elems[0]] = cb0;
                     step_codebook_indices[active_elems[1]] = cb1;
@@ -12993,6 +13018,7 @@ fn run_generate(config: &GenerateConfig) {
                         &gpu, &elem_last_hidden[e], &fast_gpu_layers, &fast_freq_slices[0],
                         &mut fast_kv_caches_0, 0, &fast_scratch, step,
                         None, None,
+                        config.fast_skip_layer,
                     );
                     let mut codebook_indices: Vec<i64> = vec![step_codebook_0[e]];
                     elem_prev_tokens_2d[e][1].push(step_codebook_0[e] as usize);
@@ -13004,6 +13030,7 @@ fn run_generate(config: &GenerateConfig) {
                             &gpu, &emb, &fast_gpu_layers, &fast_freq_slices[codebook_idx],
                             &mut fast_kv_caches_0, codebook_idx, &fast_scratch, step,
                             Some(&fast_norm_w_buf), Some(&fast_output_buf),
+                            config.fast_skip_layer,
                         );
                         let cb_row = &elem_prev_tokens_2d[e][codebook_idx + 1];
                         let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
@@ -13459,6 +13486,9 @@ impl rodio::Source for ChannelSource {
 
 fn run_stream(config: &GenerateConfig) {
     println!("=== Stream Mode: Real-time text-to-speech with audio playback ===\n");
+    if let Some(skip) = config.fast_skip_layer {
+        println!("[Area 66] Fast AR layer sensitivity: skipping layer {}", skip);
+    }
     let total_start = Instant::now();
 
     // ========== STEP 1: TOKENIZER ==========
@@ -14038,6 +14068,7 @@ fn run_stream(config: &GenerateConfig) {
                 &gpu, &last_hidden, &fast_gpu_layers, &freq_slice_0,
                 &mut fast_kv_caches, 0, &fast_scratch, step,
                 None, None,
+                config.fast_skip_layer,
             );
 
             codebook_indices.push(codebook_0);
@@ -14054,6 +14085,7 @@ fn run_stream(config: &GenerateConfig) {
                     &gpu, &emb, &fast_gpu_layers, &freq_slice,
                     &mut fast_kv_caches, codebook_idx, &fast_scratch, step,
                     Some(&fast_norm_w_buf), Some(&fast_output_buf),
+                    config.fast_skip_layer,
                 );
                 let cb_row = &prev_tokens_2d[codebook_idx + 1];
                 let cb_window = &cb_row[cb_row.len().saturating_sub(16)..];
@@ -14623,6 +14655,7 @@ fn main() {
     let mut draft_layers: usize = 0;
     let mut num_codebooks_override: usize = 0; // 0 = use default (10)
     let mut ref_cache: Option<PathBuf> = None;
+    let mut fast_skip_layer: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -14690,13 +14723,17 @@ fn main() {
                 i += 1;
                 ref_cache = Some(PathBuf::from(&args[i]));
             }
+            "--fast-skip-layer" => {
+                i += 1;
+                fast_skip_layer = Some(args[i].parse().expect("bad --fast-skip-layer"));
+            }
             _ => {
                 eprintln!("Unknown arg: {}", args[i]);
                 eprintln!("Usage: verify-weights [--export-dir DIR] [--mode t1|t2|t3|t4|t5|t6|bench-dac|generate|stream]");
                 eprintln!("       [--text TEXT] [--output FILE] [--reference-codes FILE]");
                 eprintln!("       [--checkpoint-dir DIR] [--max-tokens N] [--temperature F]");
                 eprintln!("       [--top-k N] [--top-p F] [--seed N] [--dump-chunks]");
-                eprintln!("       [--prosody-prefix TEXT] [--ref-cache FILE]");
+                eprintln!("       [--prosody-prefix TEXT] [--ref-cache FILE] [--fast-skip-layer N]");
                 std::process::exit(1);
             }
         }
@@ -14731,6 +14768,7 @@ fn main() {
                 draft_layers,
                 num_codebooks_override,
                 ref_cache: ref_cache.clone(),
+                fast_skip_layer,
             };
             run_generate(&config);
         }
@@ -14751,6 +14789,7 @@ fn main() {
                 draft_layers,
                 num_codebooks_override,
                 ref_cache,
+                fast_skip_layer,
             };
             run_stream(&config);
         }
