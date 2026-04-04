@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write as IoWrite};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::Instant;
@@ -52,7 +53,7 @@ extern "C" {
 
 // --- Manifest types ---
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 struct TensorInfo {
     shape: Vec<usize>,
     dtype: String,
@@ -142,18 +143,27 @@ fn read_bf16_tensor(path: &PathBuf, data_offset: u64, num_elements: usize) -> Ve
         .read_exact(&mut buf)
         .expect("failed to read tensor data");
 
-    buf.chunks_exact(2)
-        .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
-        .collect()
+    bf16_bytes_to_f32_vec(&buf)
 }
 
 /// Convert raw bf16 bytes (2 bytes per element, little-endian) to f32 Vec.
 /// Used for creating f32 weight copies for cblas_sgemm during prefill.
+/// Parallelized with rayon — each core converts a 256K-element chunk.
 fn bf16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(2)
-        .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
-        .collect()
+    let num_elements = bytes.len() / 2;
+    let mut result = vec![0.0f32; num_elements];
+    const CHUNK_ELEMS: usize = 256 * 1024;
+    result
+        .par_chunks_mut(CHUNK_ELEMS)
+        .enumerate()
+        .for_each(|(i, out)| {
+            let byte_start = i * CHUNK_ELEMS * 2;
+            let in_bytes = &bytes[byte_start..byte_start + out.len() * 2];
+            for (j, c) in in_bytes.chunks_exact(2).enumerate() {
+                out[j] = bf16::from_le_bytes([c[0], c[1]]).to_f32();
+            }
+        });
+    result
 }
 
 /// Read raw bf16 bytes from model.bin at the given byte offset.
@@ -605,7 +615,7 @@ fn gqa_windowed_causal_attention(
 // =====================================================================
 
 struct ModelBin {
-    model_path: PathBuf,
+    file: std::fs::File,
     data_section_offset: u64,
     manifest: HashMap<String, TensorInfo>,
 }
@@ -629,14 +639,60 @@ impl ModelBin {
         println!(
             "Loaded model.bin: {} tensors, data starts at byte {}",
             manifest.len(),
-            data_section_offset
+            data_section_offset,
         );
 
-        ModelBin {
-            model_path,
-            data_section_offset,
-            manifest,
-        }
+        // Re-open for pread — single file handle, no per-tensor open/seek/close overhead
+        let file = fs::File::open(&model_path).expect("cannot reopen model.bin for pread");
+
+        ModelBin { file, data_section_offset, manifest }
+    }
+
+    /// Create a second ModelBin sharing the same manifest but with an independent file handle.
+    /// Allows concurrent reads from separate threads without contending on a single fd.
+    fn clone_handle(&self) -> Self {
+        let file = self.file.try_clone().expect("clone model.bin file handle");
+        ModelBin { file, data_section_offset: self.data_section_offset, manifest: self.manifest.clone() }
+    }
+
+    /// pread raw bytes from model.bin at the given offset
+    fn pread_bytes(&self, offset: u64, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        self.file.read_exact_at(&mut buf, offset).expect("pread failed");
+        buf
+    }
+
+    /// pread a named bf16 tensor into a pre-allocated buffer (no alloc/dealloc overhead)
+    fn pread_into(&self, name: &str, buf: &mut [u8]) {
+        let info = self.manifest.get(name)
+            .unwrap_or_else(|| panic!("tensor '{}' not found in manifest", name));
+        let byte_len = info.shape.iter().product::<usize>() * 2;
+        assert_eq!(buf.len(), byte_len, "pread_into buffer size mismatch for {}: {} vs {}", name, buf.len(), byte_len);
+        let abs_offset = self.data_section_offset + info.offset;
+        self.file.read_exact_at(buf, abs_offset).expect("pread_into failed");
+    }
+
+    /// Get (absolute_offset, num_elements, shape) for a tensor
+    fn tensor_meta(&self, name: &str) -> (u64, usize, Vec<usize>) {
+        let info = self.manifest.get(name)
+            .unwrap_or_else(|| panic!("tensor '{}' not found in manifest", name));
+        let n: usize = info.shape.iter().product();
+        (self.data_section_offset + info.offset, n, info.shape.clone())
+    }
+
+    /// Slice raw bf16 bytes from a pre-read bulk buffer
+    fn slice_raw_bf16<'a>(&self, bulk: &'a [u8], bulk_start: u64, name: &str) -> (&'a [u8], Vec<usize>) {
+        let (abs_off, n, shape) = self.tensor_meta(name);
+        let rel = (abs_off - bulk_start) as usize;
+        let byte_len = n * 2;
+        (&bulk[rel..rel + byte_len], shape)
+    }
+
+    /// Slice and convert a 1D tensor from a pre-read bulk buffer
+    fn slice_1d(&self, bulk: &[u8], bulk_start: u64, name: &str) -> Array1<f32> {
+        let (bytes, shape) = self.slice_raw_bf16(bulk, bulk_start, name);
+        assert_eq!(shape.len(), 1, "{} is not 1D: {:?}", name, shape);
+        Array1::from(bf16_bytes_to_f32_vec(bytes))
     }
 
     /// Load a 1D tensor as Vec<f32>
@@ -648,8 +704,8 @@ impl ModelBin {
         assert_eq!(info.shape.len(), 1, "{} is not 1D: {:?}", name, info.shape);
         let n = info.shape[0];
         let abs_offset = self.data_section_offset + info.offset;
-        let data = read_bf16_tensor(&self.model_path, abs_offset, n);
-        Array1::from(data)
+        let buf = self.pread_bytes(abs_offset, n * 2);
+        Array1::from(bf16_bytes_to_f32_vec(&buf))
     }
 
     /// Load raw bf16 bytes for a tensor (for GPU upload).
@@ -661,8 +717,8 @@ impl ModelBin {
             .unwrap_or_else(|| panic!("tensor '{}' not found in manifest", name));
         let num_elements: usize = info.shape.iter().product();
         let abs_offset = self.data_section_offset + info.offset;
-        let bytes = read_raw_bf16_bytes(&self.model_path, abs_offset, num_elements);
-        (bytes, info.shape.clone())
+        let buf = self.pread_bytes(abs_offset, num_elements * 2);
+        (buf, info.shape.clone())
     }
 
     /// Load a 2D tensor as Array2<f32>
@@ -676,8 +732,8 @@ impl ModelBin {
         let cols = info.shape[1];
         let n = rows * cols;
         let abs_offset = self.data_section_offset + info.offset;
-        let data = read_bf16_tensor(&self.model_path, abs_offset, n);
-        Array2::from_shape_vec((rows, cols), data).expect("reshape failed")
+        let buf = self.pread_bytes(abs_offset, n * 2);
+        Array2::from_shape_vec((rows, cols), bf16_bytes_to_f32_vec(&buf)).expect("reshape failed")
     }
 }
 
@@ -727,7 +783,7 @@ impl CodecBin {
 
     /// Load a flat tensor as Vec<f32> with arbitrary shape.
     /// Uses the f16 weight cache: first access reads from disk and caches in f16,
-    /// subsequent accesses convert cached f16 -> f32 (no disk I/O).
+    /// subsequent accesses convert cached f16 -> f32 (no I/O).
     /// The f16 storage halves memory footprint and improves CPU cache behavior.
     fn load_flat(&self, name: &str) -> (Vec<f32>, Vec<usize>) {
         // Fast path: check cache (read lock)
@@ -741,14 +797,14 @@ impl CodecBin {
             }
         }
 
-        // Slow path: load from disk, cache as f16
+        // Slow path: read from disk, cache as f16
         let info = self
             .manifest
             .get(name)
             .unwrap_or_else(|| panic!("codec tensor '{}' not found in manifest", name));
         let num_elements: usize = info.shape.iter().product();
         let abs_offset = self.data_section_offset + info.offset;
-        let f32_data = if info.dtype == "f32" {
+        let f32_data: Vec<f32> = if info.dtype == "f32" {
             read_f32_tensor(&self.bin_path, abs_offset, num_elements)
         } else if info.dtype == "bf16" {
             read_bf16_tensor(&self.bin_path, abs_offset, num_elements)
@@ -777,7 +833,7 @@ impl CodecBin {
             .unwrap_or_else(|| panic!("codec tensor '{}' not found in manifest", name));
         let num_elements: usize = info.shape.iter().product();
         let abs_offset = self.data_section_offset + info.offset;
-        let data = if info.dtype == "f32" {
+        let data: Vec<f32> = if info.dtype == "f32" {
             read_f32_tensor(&self.bin_path, abs_offset, num_elements)
         } else if info.dtype == "bf16" {
             read_bf16_tensor(&self.bin_path, abs_offset, num_elements)
@@ -12018,9 +12074,14 @@ fn expand_code_for_speech(text: &str) -> String {
     out
 }
 
-/// In sentences with more than one comma, replace every 2nd comma with a period.
+/// Sentinel character marking a comma-origin sentence split.
+/// split_comma_heavy replaces every 2nd comma with this; chunk_text splits on it
+/// and assigns ChunkBoundary::Comma instead of Sentence.
+const COMMA_SPLIT_SENTINEL: char = '\x01';
+
+/// In sentences with more than one comma, replace every 2nd comma with the sentinel.
 /// e.g. "so, if i say this, then this, then this, all after this."
-///    → "so, if i say this. then this, then this. all after this."
+///    → "so, if i say this\x01 then this, then this\x01 all after this."
 fn split_comma_heavy(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -12049,7 +12110,7 @@ fn split_comma_heavy(text: &str) -> String {
                 for &c in sentence {
                     if c == ',' {
                         if nth % 2 == 1 {
-                            result.push('.');
+                            result.push(COMMA_SPLIT_SENTINEL);
                         } else {
                             result.push(',');
                         }
@@ -12162,11 +12223,53 @@ fn sanitize_for_speech(text: &str) -> String {
     result
 }
 
-fn chunk_text(text: &str) -> Vec<String> {
+/// What kind of boundary precedes a chunk — determines inter-chunk silence.
+/// Single source of truth for all silence gaps (generate, stream, serve.py).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ChunkBoundary {
+    /// First chunk — no preceding silence.
+    Start,
+    /// Split at comma (via split_comma_heavy). 0.1s silence.
+    Comma,
+    /// Split at sentence-ending punctuation (.!?). 0.3s silence.
+    Sentence,
+    /// Split at newline / paragraph break. 0.5s silence.
+    Newline,
+}
+
+impl ChunkBoundary {
+    /// Silence duration in seconds before this chunk.
+    fn silence_s(self) -> f64 {
+        match self {
+            ChunkBoundary::Start => 0.0,
+            ChunkBoundary::Comma => 0.1,
+            ChunkBoundary::Sentence => 0.3,
+            ChunkBoundary::Newline => 0.5,
+        }
+    }
+
+    fn silence_samples(self, sample_rate: f64) -> usize {
+        (self.silence_s() * sample_rate) as usize
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            ChunkBoundary::Start => "start",
+            ChunkBoundary::Comma => "comma",
+            ChunkBoundary::Sentence => "sentence",
+            ChunkBoundary::Newline => "newline",
+        }
+    }
+}
+
+fn chunk_text(text: &str) -> Vec<(String, ChunkBoundary)> {
     // Split into paragraphs on newlines first, then split sentences within each paragraph.
     // Newline boundaries are always preserved as chunk boundaries (they produce pauses).
     // Quote-aware: don't split on sentence-ending punctuation inside quoted strings.
-    let mut paragraphs: Vec<Vec<String>> = Vec::new();
+
+    // Track boundary type for each sentence within a paragraph.
+    // Sentences produced by split_comma_heavy (period replacing comma) get Comma boundary.
+    let mut paragraphs: Vec<Vec<(String, ChunkBoundary)>> = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -12175,12 +12278,27 @@ fn chunk_text(text: &str) -> Vec<String> {
             continue;
         }
 
-        let mut sentences: Vec<String> = Vec::new();
+        let mut sentences: Vec<(String, ChunkBoundary)> = Vec::new();
         let mut current = String::new();
         let chars: Vec<char> = trimmed.chars().collect();
         let mut in_quote = false;
         let mut i = 0;
         while i < chars.len() {
+            // Sentinel from split_comma_heavy: split here with Comma boundary
+            if chars[i] == COMMA_SPLIT_SENTINEL {
+                let t = current.trim().to_string();
+                if !t.is_empty() {
+                    sentences.push((t, ChunkBoundary::Comma));
+                }
+                current.clear();
+                // Consume trailing space after sentinel
+                if i + 1 < chars.len() && chars[i + 1] == ' ' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+
             current.push(chars[i]);
 
             // Track quote context (double quotes only — single quotes are ambiguous with apostrophes)
@@ -12213,7 +12331,7 @@ fn chunk_text(text: &str) -> Vec<String> {
                     }
                     let t = current.trim().to_string();
                     if !t.is_empty() {
-                        sentences.push(t);
+                        sentences.push((t, ChunkBoundary::Sentence));
                     }
                     current.clear();
                 }
@@ -12221,17 +12339,29 @@ fn chunk_text(text: &str) -> Vec<String> {
             i += 1;
         }
         if !current.trim().is_empty() {
-            sentences.push(current.trim().to_string());
+            sentences.push((current.trim().to_string(), ChunkBoundary::Sentence));
         }
         paragraphs.push(sentences);
     }
 
-    // Flatten: every sentence is its own chunk (no merging).
-    let mut result: Vec<String> = Vec::new();
+    // Flatten: every sentence is its own chunk.
+    // First chunk of each paragraph (except the very first) gets Newline boundary.
+    let mut result: Vec<(String, ChunkBoundary)> = Vec::new();
+    let mut is_first = true;
     for sentences in &paragraphs {
-        for s in sentences {
+        let mut is_first_in_para = true;
+        for (s, boundary) in sentences {
             if !s.is_empty() {
-                result.push(s.clone());
+                let b = if is_first {
+                    is_first = false;
+                    ChunkBoundary::Start
+                } else if is_first_in_para {
+                    ChunkBoundary::Newline
+                } else {
+                    *boundary
+                };
+                result.push((s.clone(), b));
+                is_first_in_para = false;
             }
         }
     }
@@ -13084,6 +13214,7 @@ fn run_generate(config: &GenerateConfig) {
     // ========== STEP 1: TOKENIZER ==========
     println!("Step 1: Loading tokenizer...");
     let tokenizer = FishTokenizerRust::load(&config.checkpoint_dir);
+    println!("[PHASE] tokenizer {:.0}ms", total_start.elapsed().as_secs_f64() * 1000.0);
 
     // ========== STEP 2: LOAD REFERENCE CODES ==========
     println!("\nStep 2: Loading reference codes...");
@@ -13104,107 +13235,283 @@ fn run_generate(config: &GenerateConfig) {
     let sanitized_text = sanitize_for_speech(&config.text);
     println!("\nSanitized text ({} chars -> {} chars):\n{}", config.text.len(), sanitized_text.len(), sanitized_text);
     let chunks = chunk_text(&sanitized_text);
-    println!("Chunked text: {} chunks", chunks.len());
-    for (i, c) in chunks.iter().enumerate() {
-        println!("  [{}]: \"{}\"", i, c);
+    println!("Chunked text: {} chunks [{}]", chunks.len(),
+        chunks.iter().map(|(_, b)| b.tag()).collect::<Vec<_>>().join(","));
+    for (i, (c, b)) in chunks.iter().enumerate() {
+        println!("  [{}] ({}): \"{}\"", i, b.tag(), c);
     }
+
+    println!("[PHASE] ref_codes {:.0}ms", total_start.elapsed().as_secs_f64() * 1000.0);
+
+    // Area 88: Compute ref_prefix_len, global_max_seq, and ref_cache hash early (before GPU/model load)
+    // so we can overlap KV allocation and ref_cache file read with model_weights.
+    let speaker_tokens = tokenizer.encode("<|speaker:0|>");
+    let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
+    let ref_text_str = if config.prosody_prefix.is_empty() {
+        "After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
+    } else {
+        format!("{} After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
+    };
+    let ref_text_tokens = tokenizer.encode(&ref_text_str);
+    // ref_prefix_len = 1(interleave) + speaker + ref_text + ref_t_len(semantic codes) + 1(im_end) + speaker
+    let ref_prefix_len = 1 + speaker_tokens.len() + ref_text_tokens.len() + ref_t_len + 1 + speaker_tokens.len();
+    let max_text_len = chunks.iter()
+        .map(|(c, _)| tokenizer.encode(c).len())
+        .max()
+        .unwrap_or(50)
+        .max(50);
+    let max_chunk_effective = chunks.iter()
+        .map(|(c, _)| ((c.len() as f64 * 4.0).max(50.0) as usize).min(config.max_tokens))
+        .max()
+        .unwrap_or(200);
+    let global_max_seq = ref_prefix_len + max_text_len + max_chunk_effective + 10;
+    println!("  KV pre-computed: global_max_seq={} (prefix={} + text={} + effective={} + 10)",
+        global_max_seq, ref_prefix_len, max_text_len, max_chunk_effective);
+
+    let ref_cache_hash = compute_ref_cache_hash(&ref_codes_raw, &config.prosody_prefix);
+    let cache_path = config.ref_cache.clone().unwrap_or_else(|| {
+        let dir = config.reference_codes_path.parent().unwrap_or(std::path::Path::new("."));
+        dir.join(format!(".fish_ref_cache_{:016x}.bin", ref_cache_hash))
+    });
+    // Spawn background thread to read ref_cache file from disk (Area 88: overlaps with model_weights)
+    let cache_path_bg = cache_path.clone();
+    let ref_cache_thread = std::thread::spawn(move || {
+        load_ref_kv_cache(&cache_path_bg, ref_cache_hash)
+    });
 
     // ========== STEP 3: INITIALIZE GPU & LOAD WEIGHTS ==========
     println!("\nStep 3: Initializing GPU and loading weights...");
     let gpu_init_start = Instant::now();
     let gpu = std::sync::Arc::new(GpuContext::new());
     println!("  GPU initialized in {:.1}ms", gpu_init_start.elapsed().as_secs_f64() * 1000.0);
+    println!("[PHASE] gpu_init {:.0}ms", total_start.elapsed().as_secs_f64() * 1000.0);
+
+    // Area 88: Allocate KV caches on background thread, overlapping with model weight I/O
+    let kv_gpu = std::sync::Arc::clone(&gpu);
+    let kv_alloc_thread = std::thread::spawn(move || {
+        let kv_start = Instant::now();
+        let c0: Vec<GpuSlowKvCache> = (0..N_LAYERS)
+            .map(|_| GpuSlowKvCache::new(&kv_gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
+            .collect();
+        let c1: Vec<GpuSlowKvCache> = (0..N_LAYERS)
+            .map(|_| GpuSlowKvCache::new(&kv_gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
+            .collect();
+        let c2: Vec<GpuSlowKvCache> = (0..N_LAYERS)
+            .map(|_| GpuSlowKvCache::new(&kv_gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
+            .collect();
+        let c3: Vec<GpuSlowKvCache> = (0..N_LAYERS)
+            .map(|_| GpuSlowKvCache::new(&kv_gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
+            .collect();
+        let freqs = precompute_freqs_cis(global_max_seq, HEAD_DIM, ROPE_BASE);
+        println!("  KV caches + freqs allocated in {:.0}ms (background)", kv_start.elapsed().as_secs_f64() * 1000.0);
+        (c0, c1, c2, c3, freqs)
+    });
+
+    // Area 82: Spawn codec loading immediately after GPU init — runs concurrently with model weight loading
+    let codec_export_dir = config.export_dir.clone();
+    let codec_gpu = std::sync::Arc::clone(&gpu);
+    let codec_thread = std::thread::spawn(move || {
+        let codec = std::sync::Arc::new(CodecBin::open(&codec_export_dir));
+        // Area 87: Skip warmup_dac_cache() — DacGpuCache::new reads only the ~89 decoder
+        // tensors it needs (via load_flat slow path), not all 214.  Quantizer tensors
+        // are lazy-loaded on first dac_decode_gpu_f16 call.
+        let dac_cache = std::sync::Arc::new(DacGpuCache::new(&codec, &codec_gpu));
+        (codec, dac_cache)
+    });
 
     let model = ModelBin::open(&config.export_dir);
 
-    // Load embeddings
-    println!("  Loading embeddings...");
-    let embeddings = model.load_2d("embeddings.weight"); // [155776, 1024]
-    let codebook_embeddings_2d = model.load_2d("codebook_embeddings.weight"); // [40960, 1024]
+    // Area 90: Split embedding load — I/O on main thread, bf16→f32 conversion on background thread
+    // overlapping with slow AR I/O. Saves ~80ms by hiding conversion behind SSD reads.
+    let emb_io_start = Instant::now();
+    let (codebook_bytes, codebook_shape) = model.load_raw_bf16("codebook_embeddings.weight"); // [40960, 1024]
+    let (embeddings_bytes, embeddings_shape) = model.load_raw_bf16("embeddings.weight"); // [155776, 1024]
+    let emb_io_ms = emb_io_start.elapsed().as_secs_f64() * 1000.0;
 
-    // Upload slow AR layer weights
-    println!("  Uploading slow AR weights to GPU...");
+    let emb_convert_thread = std::thread::spawn(move || {
+        let codebook_f32 = bf16_bytes_to_f32_vec(&codebook_bytes);
+        let codebook_2d = Array2::from_shape_vec(
+            (codebook_shape[0], codebook_shape[1]), codebook_f32,
+        ).expect("reshape codebook_embeddings");
+        let embeddings_f32 = bf16_bytes_to_f32_vec(&embeddings_bytes);
+        let embeddings_2d = Array2::from_shape_vec(
+            (embeddings_shape[0], embeddings_shape[1]), embeddings_f32,
+        ).expect("reshape embeddings");
+        (codebook_2d, embeddings_2d)
+    });
+
+    // Area 93: Bulk-read fast_small (403-520MB) on main thread, sequential after embedding I/O.
+    // Reduces SSD contention: thread slices fast tensors from RAM (no SSD), only reads
+    // norm+output (304MB at 1401MB) from SSD — 25% less concurrent I/O vs Area 92.
+    let fast_bulk_start = Instant::now();
+    let mut fast_min_off = u64::MAX;
+    let mut fast_max_end = 0u64;
+    {
+        let fast_tensor_names = {
+            let mut names = vec![
+                "fast_embeddings.weight".to_string(),
+                "fast_norm.weight".to_string(),
+                "fast_output.weight".to_string(),
+            ];
+            for li in 0..N_FAST_LAYERS {
+                let p = format!("fast_layers.{}.", li);
+                for s in ["attention.wqkv.weight", "attention.wo.weight",
+                           "feed_forward.w1.weight", "feed_forward.w3.weight",
+                           "feed_forward.w2.weight", "attention_norm.weight", "ffn_norm.weight"] {
+                    names.push(format!("{}{}", p, s));
+                }
+            }
+            names
+        };
+        for name in &fast_tensor_names {
+            let (abs_off, n, _) = model.tensor_meta(name);
+            fast_min_off = fast_min_off.min(abs_off);
+            fast_max_end = fast_max_end.max(abs_off + (n * 2) as u64);
+        }
+    }
+    let fast_bulk_len = (fast_max_end - fast_min_off) as usize;
+    let fast_bulk = model.pread_bytes(fast_min_off, fast_bulk_len);
+    let fast_bulk_ms = fast_bulk_start.elapsed().as_secs_f64() * 1000.0;
+    println!("  Fast bulk read: {:.0}ms ({:.1}MB)", fast_bulk_ms, fast_bulk_len as f64 / 1_048_576.0);
+
+    let fast_model = model.clone_handle();
+    let fast_weight_gpu = std::sync::Arc::clone(&gpu);
+    let fast_weight_thread = std::thread::spawn(move || {
+        let fast_start = Instant::now();
+
+        // Phase 1: Slice fast tensors from pre-read bulk data (RAM only — no SSD)
+        let (fast_emb_bytes, fast_emb_shape) = fast_model.slice_raw_bf16(&fast_bulk, fast_min_off, "fast_embeddings.weight");
+        let fast_emb_f32 = bf16_bytes_to_f32_vec(fast_emb_bytes);
+        let fast_embeddings_2d = Array2::from_shape_vec(
+            (fast_emb_shape[0], fast_emb_shape[1]), fast_emb_f32,
+        ).expect("reshape fast_embeddings");
+
+        let mut fast_gpu_layers: Vec<GpuFastLayerWeights> = Vec::with_capacity(N_FAST_LAYERS);
+        for layer_idx in 0..N_FAST_LAYERS {
+            let prefix = format!("fast_layers.{}.", layer_idx);
+            let (wqkv_bytes, _) = fast_model.slice_raw_bf16(&fast_bulk, fast_min_off, &format!("{}attention.wqkv.weight", prefix));
+            let (wo_bytes, _) = fast_model.slice_raw_bf16(&fast_bulk, fast_min_off, &format!("{}attention.wo.weight", prefix));
+            let (w1_bytes, _) = fast_model.slice_raw_bf16(&fast_bulk, fast_min_off, &format!("{}feed_forward.w1.weight", prefix));
+            let (w3_bytes, _) = fast_model.slice_raw_bf16(&fast_bulk, fast_min_off, &format!("{}feed_forward.w3.weight", prefix));
+            let (w2_bytes, _) = fast_model.slice_raw_bf16(&fast_bulk, fast_min_off, &format!("{}feed_forward.w2.weight", prefix));
+            let attn_norm_w = fast_model.slice_1d(&fast_bulk, fast_min_off, &format!("{}attention_norm.weight", prefix));
+            let ffn_norm_w = fast_model.slice_1d(&fast_bulk, fast_min_off, &format!("{}ffn_norm.weight", prefix));
+
+            fast_gpu_layers.push(GpuFastLayerWeights {
+                wqkv: fast_weight_gpu.upload_bytes(wqkv_bytes),
+                wo: fast_weight_gpu.upload_bytes(wo_bytes),
+                w1: fast_weight_gpu.upload_bytes(w1_bytes),
+                w3: fast_weight_gpu.upload_bytes(w3_bytes),
+                w2: fast_weight_gpu.upload_bytes(w2_bytes),
+                attn_norm_w: fast_weight_gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
+                ffn_norm_w: fast_weight_gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+            });
+        }
+
+        let fast_norm_w = fast_model.slice_1d(&fast_bulk, fast_min_off, "fast_norm.weight");
+        let fast_norm_w_buf = fast_weight_gpu.upload_f32(fast_norm_w.as_slice().unwrap());
+        let (fast_output_bytes, _) = fast_model.slice_raw_bf16(&fast_bulk, fast_min_off, "fast_output.weight");
+        let fast_output_buf = fast_weight_gpu.upload_bytes(fast_output_bytes);
+
+        drop(fast_bulk); // Free ~96MB
+
+        // Phase 2: Read norm+output from SSD (1401-1720MB, non-overlapping with slow AR at 520-1401MB)
+        let norm_w = fast_model.load_1d("norm.weight");
+        let norm_w_buf = fast_weight_gpu.upload_f32(norm_w.as_slice().unwrap());
+        let (output_w_bytes, _) = fast_model.load_raw_bf16("output.weight");
+        let row_bytes = DIM * 2;
+        let trim_start = TRIM_OFFSET * row_bytes;
+        let trim_end = (TRIM_OFFSET + TRIMMED_VOCAB) * row_bytes;
+        let output_w_buf = fast_weight_gpu.upload_bytes(&output_w_bytes[trim_start..trim_end]);
+
+        println!("  Fast AR + norm/output loaded in {:.0}ms (bulk-sliced + SSD)",
+            fast_start.elapsed().as_secs_f64() * 1000.0);
+
+        (norm_w_buf, output_w_buf, fast_gpu_layers, fast_norm_w_buf, fast_output_buf, fast_embeddings_2d)
+    });
+
+    // Upload slow AR layer weights (concurrent with fast_weight_thread and embedding conversion)
+    println!("  Embedding I/O: {:.0}ms (conversion in background)", emb_io_ms);
     let upload_start = Instant::now();
+    let mut io_ms = 0.0f64;
+    let mut upload_ms = 0.0f64;
+
+    // Area 91: Pre-allocated reusable I/O buffers.
+    // Each load_raw_bf16 allocates a fresh Vec via mmap (~4-8MB each), incurring kernel
+    // syscall overhead for 140 alloc/dealloc cycles. Pre-allocating and reusing buffers
+    // keeps data warm in L2 cache for the immediately-following Metal upload.
+    let (_, wqkv_n, _) = model.tensor_meta("layers.0.attention.wqkv.weight");
+    let (_, wo_n, _) = model.tensor_meta("layers.0.attention.wo.weight");
+    let (_, w1_n, _) = model.tensor_meta("layers.0.feed_forward.w1.weight");
+    let (_, w3_n, _) = model.tensor_meta("layers.0.feed_forward.w3.weight");
+    let (_, w2_n, _) = model.tensor_meta("layers.0.feed_forward.w2.weight");
+    let mut wqkv_iobuf = vec![0u8; wqkv_n * 2];
+    let mut wo_iobuf = vec![0u8; wo_n * 2];
+    let mut w1_iobuf = vec![0u8; w1_n * 2];
+    let mut w3_iobuf = vec![0u8; w3_n * 2];
+    let mut w2_iobuf = vec![0u8; w2_n * 2];
+
     let mut gpu_layers: Vec<GpuLayerWeights> = Vec::with_capacity(N_LAYERS);
     for layer_idx in 0..N_LAYERS {
         let prefix = format!("layers.{}.", layer_idx);
-        let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix));
-        let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));
-        let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));
-        let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));
-        let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));
+        let t0 = Instant::now();
+
+        // Read into pre-allocated buffers (no mmap/munmap per call)
+        model.pread_into(&format!("{}attention.wqkv.weight", prefix), &mut wqkv_iobuf);
+        model.pread_into(&format!("{}attention.wo.weight", prefix), &mut wo_iobuf);
+        model.pread_into(&format!("{}feed_forward.w1.weight", prefix), &mut w1_iobuf);
+        model.pread_into(&format!("{}feed_forward.w3.weight", prefix), &mut w3_iobuf);
+        model.pread_into(&format!("{}feed_forward.w2.weight", prefix), &mut w2_iobuf);
         let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix));
         let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix));
         let q_norm_w = model.load_1d(&format!("{}attention.q_norm.weight", prefix));
         let k_norm_w = model.load_1d(&format!("{}attention.k_norm.weight", prefix));
+        let t1 = Instant::now();
+        io_ms += (t1 - t0).as_secs_f64() * 1000.0;
 
+        let wqkv_gpu = gpu.upload_bytes(&wqkv_iobuf);
+        let wo_gpu = gpu.upload_bytes(&wo_iobuf);
+        let w1_gpu = gpu.upload_bytes(&w1_iobuf);
+        let w3_gpu = gpu.upload_bytes(&w3_iobuf);
+        let w2_gpu = gpu.upload_bytes(&w2_iobuf);
+        let attn_norm_gpu = gpu.upload_f32(attn_norm_w.as_slice().unwrap());
+        let ffn_norm_gpu = gpu.upload_f32(ffn_norm_w.as_slice().unwrap());
+        let q_norm_gpu = gpu.upload_f32(q_norm_w.as_slice().unwrap());
+        let k_norm_gpu = gpu.upload_f32(k_norm_w.as_slice().unwrap());
+        let t2 = Instant::now();
+        upload_ms += (t2 - t1).as_secs_f64() * 1000.0;
+
+        // Area 89: Skip bf16→f32 conversion — generate mode uses all-GPU Metal prefill
         gpu_layers.push(GpuLayerWeights {
-            wqkv: gpu.upload_bytes(&wqkv_bytes),
-            wo: gpu.upload_bytes(&wo_bytes),
-            w1: gpu.upload_bytes(&w1_bytes),
-            w3: gpu.upload_bytes(&w3_bytes),
-            w2: gpu.upload_bytes(&w2_bytes),
-            attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
-            ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
+            wqkv: wqkv_gpu,
+            wo: wo_gpu,
+            w1: w1_gpu,
+            w3: w3_gpu,
+            w2: w2_gpu,
+            attn_norm_w: attn_norm_gpu,
+            ffn_norm_w: ffn_norm_gpu,
             q_norm_w: q_norm_w.to_vec(),
             k_norm_w: k_norm_w.to_vec(),
-            q_norm_w_gpu: gpu.upload_f32(q_norm_w.as_slice().unwrap()),
-            k_norm_w_gpu: gpu.upload_f32(k_norm_w.as_slice().unwrap()),
-            wqkv_f32: bf16_bytes_to_f32_vec(&wqkv_bytes),
-            wo_f32: bf16_bytes_to_f32_vec(&wo_bytes),
-            w1_f32: bf16_bytes_to_f32_vec(&w1_bytes),
-            w3_f32: bf16_bytes_to_f32_vec(&w3_bytes),
-            w2_f32: bf16_bytes_to_f32_vec(&w2_bytes),
+            q_norm_w_gpu: q_norm_gpu,
+            k_norm_w_gpu: k_norm_gpu,
+            wqkv_f32: vec![],
+            wo_f32: vec![],
+            w1_f32: vec![],
+            w3_f32: vec![],
+            w2_f32: vec![],
         });
     }
-    println!("  Slow AR weights uploaded in {:.1}ms", upload_start.elapsed().as_secs_f64() * 1000.0);
+    println!("  Slow AR: io={:.0}ms upload={:.0}ms total={:.1}ms",
+        io_ms, upload_ms, upload_start.elapsed().as_secs_f64() * 1000.0);
 
-    // Load norm + output weights
-    let norm_w = model.load_1d("norm.weight");
-    let norm_w_buf = gpu.upload_f32(norm_w.as_slice().unwrap());
-    let (output_w_bytes, _) = model.load_raw_bf16("output.weight");
-    // Trim output weight to only rows TRIM_OFFSET..TRIM_OFFSET+TRIMMED_VOCAB (8.4MB vs 319MB)
-    let row_bytes = DIM * 2; // bf16
-    let trim_start = TRIM_OFFSET * row_bytes;
-    let trim_end = (TRIM_OFFSET + TRIMMED_VOCAB) * row_bytes;
-    let output_w_buf = gpu.upload_bytes(&output_w_bytes[trim_start..trim_end]);
-    println!("  output.weight trimmed: [{}, {}] -> [{}, {}] ({:.1}MB -> {:.1}MB)",
-        VOCAB_SIZE, DIM, TRIMMED_VOCAB, DIM,
-        (VOCAB_SIZE * DIM * 2) as f64 / 1e6,
-        (TRIMMED_VOCAB * DIM * 2) as f64 / 1e6);
+    println!("  Slow AR weight loading: {:.1}ms", gpu_init_start.elapsed().as_secs_f64() * 1000.0);
+    println!("[PHASE] model_weights {:.0}ms", total_start.elapsed().as_secs_f64() * 1000.0);
 
-    // Load fast AR weights
-    println!("  Uploading fast AR weights to GPU...");
-    let mut fast_gpu_layers: Vec<GpuFastLayerWeights> = Vec::with_capacity(N_FAST_LAYERS);
-    for layer_idx in 0..N_FAST_LAYERS {
-        let prefix = format!("fast_layers.{}.", layer_idx);
-        let (wqkv_bytes, _) = model.load_raw_bf16(&format!("{}attention.wqkv.weight", prefix));
-        let (wo_bytes, _) = model.load_raw_bf16(&format!("{}attention.wo.weight", prefix));
-        let (w1_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w1.weight", prefix));
-        let (w3_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w3.weight", prefix));
-        let (w2_bytes, _) = model.load_raw_bf16(&format!("{}feed_forward.w2.weight", prefix));
-        let attn_norm_w = model.load_1d(&format!("{}attention_norm.weight", prefix));
-        let ffn_norm_w = model.load_1d(&format!("{}ffn_norm.weight", prefix));
+    // Join KV allocation thread (Area 88: ran concurrently with model_weights)
+    let (mut slow_kv_caches, mut slow_kv_caches_1, mut slow_kv_caches_2, mut slow_kv_caches_3, freqs_cis) =
+        kv_alloc_thread.join().expect("KV alloc thread panicked");
 
-        fast_gpu_layers.push(GpuFastLayerWeights {
-            wqkv: gpu.upload_bytes(&wqkv_bytes),
-            wo: gpu.upload_bytes(&wo_bytes),
-            w1: gpu.upload_bytes(&w1_bytes),
-            w3: gpu.upload_bytes(&w3_bytes),
-            w2: gpu.upload_bytes(&w2_bytes),
-            attn_norm_w: gpu.upload_f32(attn_norm_w.as_slice().unwrap()),
-            ffn_norm_w: gpu.upload_f32(ffn_norm_w.as_slice().unwrap()),
-        });
-    }
-
-    let fast_norm_w = model.load_1d("fast_norm.weight");
-    let fast_norm_w_buf = gpu.upload_f32(fast_norm_w.as_slice().unwrap());
-    let (fast_output_bytes, _) = model.load_raw_bf16("fast_output.weight");
-    let fast_output_buf = gpu.upload_bytes(&fast_output_bytes);
-    let fast_embeddings_2d = model.load_2d("fast_embeddings.weight"); // [4096, 1024]
-
-    let total_weight_ms = gpu_init_start.elapsed().as_secs_f64() * 1000.0;
-    println!("  Total weight loading: {:.1}ms", total_weight_ms);
+    let phase_detail_start = Instant::now();
 
     // Pre-allocate scratch buffers (reused across all chunks, layers, and tokens)
     let slow_scratch = SlowDecodeScratch::new(&gpu);
@@ -13222,18 +13529,13 @@ fn run_generate(config: &GenerateConfig) {
     let logits_normed_buf = gpu.alloc_buffer((4 * DIM * std::mem::size_of::<f32>()) as u64);
     let logits_packed_buf = gpu.alloc_buffer((4 * TRIMMED_VOCAB * std::mem::size_of::<f32>()) as u64);
     let fast_freqs_cis = precompute_freqs_cis(NUM_CODEBOOKS, FAST_HEAD_DIM, ROPE_BASE);
-    let scale_factor = 1.0 / (NUM_CODEBOOKS as f32 + 1.0).sqrt();
-    let speaker_tokens = tokenizer.encode("<|speaker:0|>");
-
-    // Load codec once for DAC decode (Arc for sharing with background DAC threads)
-    let codec = std::sync::Arc::new(CodecBin::open(&config.export_dir));
-    codec.warmup_dac_cache();
-    let dac_cache = std::sync::Arc::new(DacGpuCache::new(&codec, &gpu));
+    // scale_factor and speaker_tokens computed early (Area 88)
+    println!("  [detail] scratch+freqs: {:.0}ms", phase_detail_start.elapsed().as_secs_f64() * 1000.0);
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
     let mut total_tokens = 0usize;
-    let _silence_gap_samples = (0.3 * 44100.0) as usize; // 0.3s silence between chunks
+    // Silence gaps between chunks are determined by ChunkBoundary::silence_samples()
 
     // --dump-chunks: per-chunk statistics accumulator
     // Each entry stores stats that are known at decode time; dac_ms and audio info are filled in
@@ -13258,13 +13560,7 @@ fn run_generate(config: &GenerateConfig) {
     // ========== STEP 4A: REFERENCE PREFIX (once, reused for all chunks) ==========
     println!("\nStep 4A: Building reference prefix...");
 
-    // Reference prefix: [interleave] [speaker:0] [ref_text] [ref_audio_codes] [im_end] [speaker:0]
-    let ref_text_str = if config.prosody_prefix.is_empty() {
-        "After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.".to_string()
-    } else {
-        format!("{} After running diagnostics on the Praetor suit, it appears that I can activate optional challenges that, when completed, will assist in upgrading your arsenal at an accelerated pace.", config.prosody_prefix)
-    };
-    let ref_text_tokens = tokenizer.encode(&ref_text_str);
+    // Build ref_prefix token sequences (ref_text_str and ref_text_tokens computed early in Area 88)
     let mut ref_prefix_row0: Vec<i64> = Vec::new();
     ref_prefix_row0.push(tokenizer.interleave_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
@@ -13276,7 +13572,7 @@ fn run_generate(config: &GenerateConfig) {
     let vq_end = ref_prefix_row0.len();
     ref_prefix_row0.push(tokenizer.im_end_id as i64);
     for &t in &speaker_tokens { ref_prefix_row0.push(t as i64); }
-    let ref_prefix_len = ref_prefix_row0.len();
+    assert_eq!(ref_prefix_row0.len(), ref_prefix_len);
     println!("  Reference prefix: {} tokens ({} ref_text + vq range {}..{})", ref_prefix_len, ref_text_tokens.len(), vq_start, vq_end);
 
     // Multi-codebook version for the reference prefix
@@ -13288,6 +13584,9 @@ fn run_generate(config: &GenerateConfig) {
             ref_prefix_multi[cb + 1][pos] = ref_codes_raw[cb * ref_t_len + t_offset];
         }
     }
+
+    // Area 90: Join embedding conversion thread (ran concurrently with slow AR I/O + upload)
+    let (codebook_embeddings_2d, embeddings) = emb_convert_thread.join().expect("embedding conversion thread panicked");
 
     // Compute embeddings for reference prefix (includes codebook embeddings for semantic tokens)
     let mut x_ref = Array2::<f32>::zeros((ref_prefix_len, DIM));
@@ -13313,54 +13612,15 @@ fn run_generate(config: &GenerateConfig) {
         }
     }
 
-    // Compute max text tokens per chunk (dynamic based on actual chunks)
-    let max_text_len = chunks.iter()
-        .map(|c| tokenizer.encode(c).len())
-        .max()
-        .unwrap_or(50)
-        .max(50); // floor at 50
-    // Right-size KV allocation: use actual max effective tokens per chunk, not config.max_tokens (5000).
-    // Each chunk's effective max is (chunk_text.len() * 4.0).max(50.0), capped at config.max_tokens.
-    let max_chunk_effective = chunks.iter()
-        .map(|c| ((c.len() as f64 * 4.0).max(50.0) as usize).min(config.max_tokens))
-        .max()
-        .unwrap_or(200);
-    let global_max_seq = ref_prefix_len + max_text_len + max_chunk_effective + 10;
-    println!("  KV allocation: global_max_seq={} (prefix={} + text={} + effective={} + 10)",
-        global_max_seq, ref_prefix_len, max_text_len, max_chunk_effective);
-    let freqs_cis = precompute_freqs_cis(global_max_seq, HEAD_DIM, ROPE_BASE);
-
-    // Allocate KV caches once with global max size
-    // Elements 0-3 for batched decode (B=1/B=2/B=3/B=4)
-    let mut slow_kv_caches: Vec<GpuSlowKvCache> = (0..N_LAYERS)
-        .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
-        .collect();
-    let mut slow_kv_caches_1: Vec<GpuSlowKvCache> = (0..N_LAYERS)
-        .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
-        .collect();
-    let mut slow_kv_caches_2: Vec<GpuSlowKvCache> = (0..N_LAYERS)
-        .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
-        .collect();
-    let mut slow_kv_caches_3: Vec<GpuSlowKvCache> = (0..N_LAYERS)
-        .map(|_| GpuSlowKvCache::new(&gpu, N_LOCAL_HEADS, global_max_seq, HEAD_DIM))
-        .collect();
-
-    // Compute cache hash for invalidation
-    let ref_cache_hash = compute_ref_cache_hash(&ref_codes_raw, &config.prosody_prefix);
-
-    // Auto-generate cache path if not specified (default ref-cache)
-    let cache_path = config.ref_cache.clone().unwrap_or_else(|| {
-        let dir = config.reference_codes_path.parent().unwrap_or(std::path::Path::new("."));
-        dir.join(format!(".fish_ref_cache_{:016x}.bin", ref_cache_hash))
-    });
+    // KV caches and freqs_cis already allocated early (Area 88)
 
     // Allocate PrefillScratch (needed even for cache-hit path, used later in text prefill)
     let prefill_scratch = PrefillScratch::new(&gpu, global_max_seq);
 
-    // Try loading cached KV state, or compute from scratch and save
+    // Area 88: Join ref_cache background read thread (started before model_weights)
     let (kv_snapshot, kv_snapshot_breath, breath_prefix_len_effective) = {
-        let cache_path = &cache_path;
-        if let Some((snap, breath_snap)) = load_ref_kv_cache(cache_path, ref_cache_hash) {
+        let cached = ref_cache_thread.join().expect("ref_cache read thread panicked");
+        if let Some((snap, breath_snap)) = cached {
             let breath_len = breath_snap.len;
             println!("  Loaded cached KV state from {} ({} + {} positions)", cache_path.display(), snap.len, breath_len);
             (snap, breath_snap, breath_len)
@@ -13473,7 +13733,7 @@ fn run_generate(config: &GenerateConfig) {
             println!("  Breath prefix: {} tokens, KV snapshot taken", breath_prefix_len);
 
             // Save cache to disk
-            save_ref_kv_cache(cache_path, ref_cache_hash, &kv_snapshot, &kv_snapshot_breath)
+            save_ref_kv_cache(&cache_path, ref_cache_hash, &kv_snapshot, &kv_snapshot_breath)
                 .unwrap_or_else(|e| eprintln!("Warning: failed to save ref KV cache: {}", e));
             println!("  Saved KV cache to {}", cache_path.display());
 
@@ -13482,6 +13742,16 @@ fn run_generate(config: &GenerateConfig) {
     };
 
     let effective_prefix_len = ref_prefix_len;
+    println!("[PHASE] ref_cache {:.0}ms", total_start.elapsed().as_secs_f64() * 1000.0);
+
+    // Join codec background thread (Area 80: ran concurrently with ref cache)
+    let (codec, dac_cache) = codec_thread.join().expect("codec background thread panicked");
+    println!("[PHASE] codec {:.0}ms", total_start.elapsed().as_secs_f64() * 1000.0);
+
+    // Join fast weight loading thread (Area 86: ran concurrently with ref_cache)
+    let (norm_w_buf, output_w_buf, fast_gpu_layers, fast_norm_w_buf, fast_output_buf, fast_embeddings_2d) =
+        fast_weight_thread.join().expect("fast weight thread panicked");
+    println!("[PHASE] ready {:.0}ms", total_start.elapsed().as_secs_f64() * 1000.0);
 
     // ========== STEP 4B: GENERATE CHUNKS IN BATCHED GROUPS ==========
     // Batched decode: process up to 4 chunks simultaneously using bf16_matvec_batch4.
@@ -13515,7 +13785,7 @@ fn run_generate(config: &GenerateConfig) {
     let mut sorted_chunk_indices: Vec<usize> = (0..chunks.len()).collect();
     // Skip smart pairing when dump-chunks is active (serve.py streams chunks in order)
     if !config.dump_chunks {
-        sorted_chunk_indices.sort_by(|&a, &b| chunks[b].len().cmp(&chunks[a].len()));
+        sorted_chunk_indices.sort_by(|&a, &b| chunks[b].0.len().cmp(&chunks[a].0.len()));
     }
     let sorted_triplets: Vec<Vec<usize>> = sorted_chunk_indices
         .chunks(4)
@@ -13524,7 +13794,7 @@ fn run_generate(config: &GenerateConfig) {
     println!("  Smart chunk pairing: {} groups from {} chunks (sorted by length, B<=4)",
         sorted_triplets.len(), chunks.len());
     for (i, group) in sorted_triplets.iter().enumerate() {
-        let lens: Vec<usize> = group.iter().map(|&ci| chunks[ci].len()).collect();
+        let lens: Vec<usize> = group.iter().map(|&ci| chunks[ci].0.len()).collect();
         println!("    Group {}: chunks {:?} (char lens: {:?})", i, group.iter().map(|ci| ci + 1).collect::<Vec<_>>(), lens);
     }
 
@@ -13571,7 +13841,7 @@ fn run_generate(config: &GenerateConfig) {
 
         for elem in 0..batch_size {
             let chunk_idx = chunk_indices[elem];
-            let chunk_text = &chunks[chunk_idx];
+            let (chunk_text, _chunk_boundary) = &chunks[chunk_idx];
             println!("\n  --- Setup chunk {}/{}: \"{}\" ---", chunk_idx + 1, chunks.len(), chunk_text);
 
             let chunk_start = Instant::now();
@@ -14165,7 +14435,7 @@ fn run_generate(config: &GenerateConfig) {
         // Phase 3: Finalize each element and spawn DAC
         for elem in 0..batch_size {
             let chunk_idx = chunk_indices[elem];
-            let chunk_text = &chunks[chunk_idx];
+            let (chunk_text, _chunk_boundary) = &chunks[chunk_idx];
             let chunk_tokens = elem_chunk_codes[elem].len();
             total_tokens += chunk_tokens;
 
@@ -14329,12 +14599,14 @@ fn run_generate(config: &GenerateConfig) {
     println!("\n  [DEBUG-ASSEMBLY] Assembling {} chunks into final audio:", chunks.len());
     for ci in 0..chunks.len() {
         if let Some(audio) = chunk_audio_results[ci].take() {
+            let (_, boundary) = &chunks[ci];
+            let silence_samples = boundary.silence_samples(44100.0);
             let peak_abs = audio.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-            println!("  [DEBUG-ASSEMBLY] Chunk {}: {} samples ({:.2}s), peak={:.4}, all_audio before={} after={}",
+            println!("  [DEBUG-ASSEMBLY] Chunk {}: {} samples ({:.2}s), peak={:.4}, gap={}ms ({}), all_audio before={} after={}",
                 ci + 1, audio.len(), audio.len() as f64 / 44100.0, peak_abs,
-                all_audio.len(), all_audio.len() + audio.len() + if ci > 0 { (0.1 * 44100.0) as usize } else { 0 });
-            if ci > 0 && !all_audio.is_empty() {
-                let silence_samples = (0.1 * 44100.0) as usize;
+                (boundary.silence_s() * 1000.0) as usize, boundary.tag(),
+                all_audio.len(), all_audio.len() + audio.len() + silence_samples);
+            if silence_samples > 0 && !all_audio.is_empty() {
                 all_audio.extend(std::iter::repeat(0.0f32).take(silence_samples));
             }
             all_audio.extend(&audio);
@@ -14489,9 +14761,10 @@ fn run_stream(config: &GenerateConfig) {
     let sanitized_text = sanitize_for_speech(&config.text);
     println!("\nSanitized text ({} chars -> {} chars):\n{}", config.text.len(), sanitized_text.len(), sanitized_text);
     let chunks = chunk_text(&sanitized_text);
-    println!("Text chunked into {} sentence(s):", chunks.len());
-    for (i, c) in chunks.iter().enumerate() {
-        println!("  [{}]: \"{}\"", i, c);
+    println!("Chunked text: {} chunks [{}]", chunks.len(),
+        chunks.iter().map(|(_, b)| b.tag()).collect::<Vec<_>>().join(","));
+    for (i, (c, b)) in chunks.iter().enumerate() {
+        println!("  [{}] ({}): \"{}\"", i, b.tag(), c);
     }
 
     // ========== STEP 3: INITIALIZE GPU & LOAD WEIGHTS ==========
@@ -14535,11 +14808,12 @@ fn run_stream(config: &GenerateConfig) {
             k_norm_w: k_norm_w.to_vec(),
             q_norm_w_gpu: gpu.upload_f32(q_norm_w.as_slice().unwrap()),
             k_norm_w_gpu: gpu.upload_f32(k_norm_w.as_slice().unwrap()),
-            wqkv_f32: bf16_bytes_to_f32_vec(&wqkv_bytes),
-            wo_f32: bf16_bytes_to_f32_vec(&wo_bytes),
-            w1_f32: bf16_bytes_to_f32_vec(&w1_bytes),
-            w3_f32: bf16_bytes_to_f32_vec(&w3_bytes),
-            w2_f32: bf16_bytes_to_f32_vec(&w2_bytes),
+            // Area 89: Skip bf16→f32 — stream mode uses all-GPU Metal prefill
+            wqkv_f32: vec![],
+            wo_f32: vec![],
+            w1_f32: vec![],
+            w3_f32: vec![],
+            w2_f32: vec![],
         });
     }
     println!("  Slow AR weights uploaded in {:.1}ms", upload_start.elapsed().as_secs_f64() * 1000.0);
@@ -14602,7 +14876,7 @@ fn run_stream(config: &GenerateConfig) {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(config.seed);
     let mut all_audio: Vec<f32> = Vec::new();
     let mut total_tokens = 0usize;
-    let silence_gap_samples = (0.3 * 44100.0) as usize;
+    // Silence gaps between chunks determined by ChunkBoundary::silence_samples()
 
     // ========== STEP 4A: REFERENCE PREFIX ==========
     println!("\nStep 4A: Building reference prefix...");
@@ -14831,22 +15105,22 @@ fn run_stream(config: &GenerateConfig) {
     // With only 1 chunk: generate it, DAC it, send immediately.
     // With 2+ chunks: DAC(N) overlaps with decode(N+1).
 
-    let mut buffered_audio: Vec<Vec<f32>> = Vec::new();
+    let mut buffered_audio: Vec<(Vec<f32>, ChunkBoundary)> = Vec::new();
     let mut first_audio_sent = false;
     let mut time_to_first_audio: Option<f64> = None;
     let buffer_ahead = 1;
 
     // Pending DAC thread from previous chunk (if any).
-    // Contains: (chunk_idx, join_handle producing (audio_samples, dac_ms))
-    let mut pending_dac_stream: Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = None;
+    // Contains: (chunk_idx, boundary, join_handle producing (audio_samples, dac_ms))
+    let mut pending_dac_stream: Option<(usize, ChunkBoundary, std::thread::JoinHandle<(Vec<f32>, f64)>)> = None;
 
     /// Collect result from a pending DAC background thread for streaming mode.
     /// Appends to all_audio and buffered_audio, and sends to audio_tx as appropriate.
+    /// Silence gap is determined by the chunk's ChunkBoundary.
     fn collect_pending_dac_stream(
-        pending: &mut Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)>,
+        pending: &mut Option<(usize, ChunkBoundary, std::thread::JoinHandle<(Vec<f32>, f64)>)>,
         all_audio: &mut Vec<f32>,
-        buffered_audio: &mut Vec<Vec<f32>>,
-        silence_gap_samples: usize,
+        buffered_audio: &mut Vec<(Vec<f32>, ChunkBoundary)>,
         first_audio_sent: &mut bool,
         time_to_first_audio: &mut Option<f64>,
         total_start: &Instant,
@@ -14854,20 +15128,22 @@ fn run_stream(config: &GenerateConfig) {
         buffer_ahead: usize,
         chunks_len: usize,
     ) {
-        if let Some((prev_chunk_idx, handle)) = pending.take() {
+        if let Some((prev_chunk_idx, boundary, handle)) = pending.take() {
             let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
             let audio_duration = chunk_audio.len() as f64 / 44100.0;
-            println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s audio)",
-                prev_chunk_idx + 1, dac_ms, chunk_audio.len(), audio_duration);
+            let silence_samples = boundary.silence_samples(44100.0);
+            println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s audio), gap={}ms ({})",
+                prev_chunk_idx + 1, dac_ms, chunk_audio.len(), audio_duration,
+                (boundary.silence_s() * 1000.0) as usize, boundary.tag());
 
             // Collect for WAV file output
-            if prev_chunk_idx > 0 {
-                all_audio.extend(std::iter::repeat(0.0f32).take(silence_gap_samples));
+            if silence_samples > 0 && !all_audio.is_empty() {
+                all_audio.extend(std::iter::repeat(0.0f32).take(silence_samples));
             }
             all_audio.extend(&chunk_audio);
 
             // Buffer/stream logic
-            buffered_audio.push(chunk_audio);
+            buffered_audio.push((chunk_audio, boundary));
 
             // Once we have buffer_ahead chunks (or this is the last chunk), start sending
             if buffered_audio.len() >= buffer_ahead || prev_chunk_idx == chunks_len - 1 {
@@ -14877,10 +15153,11 @@ fn run_stream(config: &GenerateConfig) {
                     println!("\n  >>> TIME TO FIRST AUDIO: {:.0}ms <<<", ttfa);
                     println!("  >>> Sending {} buffered chunk(s) to audio output <<<", buffered_audio.len());
 
-                    for (buf_idx, buf_chunk) in buffered_audio.drain(..).enumerate() {
+                    for (buf_idx, (buf_chunk, buf_boundary)) in buffered_audio.drain(..).enumerate() {
                         let samples = buf_chunk.len();
-                        if buf_idx > 0 {
-                            let silence = vec![0.0f32; silence_gap_samples];
+                        let buf_silence = buf_boundary.silence_samples(44100.0);
+                        if buf_idx > 0 && buf_silence > 0 {
+                            let silence = vec![0.0f32; buf_silence];
                             audio_tx.send(silence).expect("audio channel send failed");
                         }
                         audio_tx.send(buf_chunk).expect("audio channel send failed");
@@ -14888,10 +15165,13 @@ fn run_stream(config: &GenerateConfig) {
                     }
                     *first_audio_sent = true;
                 } else {
-                    for buf_chunk in buffered_audio.drain(..) {
+                    for (buf_chunk, buf_boundary) in buffered_audio.drain(..) {
                         let samples = buf_chunk.len();
-                        let silence = vec![0.0f32; silence_gap_samples];
-                        audio_tx.send(silence).expect("audio channel send failed");
+                        let buf_silence = buf_boundary.silence_samples(44100.0);
+                        if buf_silence > 0 {
+                            let silence = vec![0.0f32; buf_silence];
+                            audio_tx.send(silence).expect("audio channel send failed");
+                        }
                         audio_tx.send(buf_chunk).expect("audio channel send failed");
                         println!("  >>> Sent chunk to player ({} samples) <<<", samples);
                     }
@@ -14900,7 +15180,7 @@ fn run_stream(config: &GenerateConfig) {
         }
     }
 
-    for (chunk_idx, chunk_text_str) in chunks.iter().enumerate() {
+    for (chunk_idx, (chunk_text_str, chunk_boundary)) in chunks.iter().enumerate() {
         println!("\n========== Chunk {}/{}: \"{}\" ==========", chunk_idx + 1, chunks.len(), chunk_text_str);
         let chunk_start = Instant::now();
 
@@ -15169,7 +15449,7 @@ fn run_stream(config: &GenerateConfig) {
         // Before spawning this chunk's DAC, collect any pending DAC from previous chunk
         collect_pending_dac_stream(
             &mut pending_dac_stream, &mut all_audio, &mut buffered_audio,
-            silence_gap_samples, &mut first_audio_sent, &mut time_to_first_audio,
+            &mut first_audio_sent, &mut time_to_first_audio,
             &total_start, &audio_tx, buffer_ahead, chunks.len(),
         );
 
@@ -15184,13 +15464,13 @@ fn run_stream(config: &GenerateConfig) {
             let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
             (audio, dac_ms)
         });
-        pending_dac_stream = Some((chunk_idx, handle));
+        pending_dac_stream = Some((chunk_idx, *chunk_boundary, handle));
     }
 
     // Collect final pending DAC result
     collect_pending_dac_stream(
         &mut pending_dac_stream, &mut all_audio, &mut buffered_audio,
-        silence_gap_samples, &mut first_audio_sent, &mut time_to_first_audio,
+        &mut first_audio_sent, &mut time_to_first_audio,
         &total_start, &audio_tx, buffer_ahead, chunks.len(),
     );
 
@@ -15201,10 +15481,11 @@ fn run_stream(config: &GenerateConfig) {
             time_to_first_audio = Some(ttfa);
             println!("\n  >>> TIME TO FIRST AUDIO: {:.0}ms <<<", ttfa);
         }
-        for (buf_idx, buf_chunk) in buffered_audio.drain(..).enumerate() {
+        for (buf_idx, (buf_chunk, buf_boundary)) in buffered_audio.drain(..).enumerate() {
             let samples = buf_chunk.len();
-            if first_audio_sent || buf_idx > 0 {
-                let silence = vec![0.0f32; silence_gap_samples];
+            let buf_silence = buf_boundary.silence_samples(44100.0);
+            if (first_audio_sent || buf_idx > 0) && buf_silence > 0 {
+                let silence = vec![0.0f32; buf_silence];
                 audio_tx.send(silence).expect("audio channel send failed");
             }
             audio_tx.send(buf_chunk).expect("audio channel send failed");

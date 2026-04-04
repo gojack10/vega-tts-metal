@@ -20,29 +20,37 @@ import time
 import uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parent
 BINARY = str(ROOT / "verify-weights" / "target" / "release" / "verify-weights")
 WORK_DIR = str(ROOT / "verify-weights")
+LOG_FILE = ROOT / "tts_debug.log"
 PORT = 8787
 
 _gen_lock = threading.Lock()
 _jobs: dict = {}
+_log_lock = threading.Lock()
 
 
-def _build_concat_wav(tmp_dir: Path) -> bytes:
+## Silence gaps (seconds) by boundary tag — must match ChunkBoundary in main.rs
+_BOUNDARY_SILENCE = {"start": 0.0, "comma": 0.1, "sentence": 0.3, "newline": 0.5}
+
+def _build_concat_wav(tmp_dir: Path, boundaries: list[str] | None = None) -> bytes:
     """Read all chunk_XX.wav files in order, concatenate PCM, return single WAV."""
     chunk_files = sorted(tmp_dir.glob("chunk_*.wav"))
     if not chunk_files:
         return b""
 
     all_pcm = bytearray()
-    silence = b"\x00\x00" * int(0.1 * 44100)  # 100ms silence
 
     for i, f in enumerate(chunk_files):
         data = f.read_bytes()
         if len(data) > 44:
             if i > 0:
+                tag = boundaries[i] if boundaries and i < len(boundaries) else "sentence"
+                gap_s = _BOUNDARY_SILENCE.get(tag, 0.3)
+                silence = b"\x00\x00" * int(gap_s * 44100)
                 all_pcm.extend(silence)
             all_pcm.extend(data[44:])
 
@@ -125,6 +133,7 @@ textarea::placeholder { color: var(--fg2); font-style: italic; }
 <script>
 let audioCtx = null;
 let fetchedChunks = 0;
+let fetchingChunks = false;
 let scheduledChunks = 0;
 let nextStartTime = 0;    // end of last scheduled chunk (= total audio duration so far)
 let playbackOrigin = 0;   // audioCtx.currentTime when first chunk started playing
@@ -132,13 +141,16 @@ let pollTimer = null;
 let rafId = null;
 let isPaused = false;
 let currentJobId = null;
-const BUFFER_CHUNKS = 5;
+const BUFFER_CHUNKS = 2;
 let pendingBuffers = [];
 let playbackStarted = false;
 let genDone = false;
 let decodedBuffers = [];
 let activeSources = [];
 let isGenerating = false;
+let chunkBoundaries = [];  // boundary tags from engine: "start","comma","sentence","newline"
+// Silence gaps (seconds) by boundary tag — single source of truth is ChunkBoundary in main.rs
+const BOUNDARY_SILENCE = {start: 0, comma: 0.1, sentence: 0.3, newline: 0.5};
 
 function fmt(sec) {
     const m = Math.floor(sec / 60);
@@ -203,7 +215,8 @@ function scheduleBuffer(audioBuf, index) {
     const src = audioCtx.createBufferSource();
     src.buffer = audioBuf;
     src.connect(audioCtx.destination);
-    if (index > 0) nextStartTime += 0.1;
+    const tag = chunkBoundaries[index] || 'sentence';
+    if (index > 0) nextStartTime += (BOUNDARY_SILENCE[tag] || 0.3);
     const startAt = Math.max(audioCtx.currentTime + 0.02, nextStartTime);
     if (scheduledChunks === 0) playbackOrigin = startAt;
     src.start(startAt);
@@ -216,7 +229,7 @@ function scheduleBuffer(audioBuf, index) {
 function getTotalDuration() {
     let d = 0;
     for (let i = 0; i < decodedBuffers.length; i++) {
-        if (i > 0) d += 0.1;
+        if (i > 0) { const t = chunkBoundaries[i] || 'sentence'; d += (BOUNDARY_SILENCE[t] || 0.3); }
         d += decodedBuffers[i].duration;
     }
     return d;
@@ -235,7 +248,8 @@ function seekTo(frac) {
 
     let cumTime = 0, startIdx = decodedBuffers.length - 1, offset = 0;
     for (let i = 0; i < decodedBuffers.length; i++) {
-        const gap = i > 0 ? 0.1 : 0;
+        const tag = chunkBoundaries[i] || 'sentence';
+        const gap = i > 0 ? (BOUNDARY_SILENCE[tag] || 0.3) : 0;
         const chunkStart = cumTime + gap;
         const chunkEnd = chunkStart + decodedBuffers[i].duration;
         if (target < chunkEnd) { startIdx = i; offset = Math.max(0, target - chunkStart); break; }
@@ -250,7 +264,7 @@ function seekTo(frac) {
         const src = audioCtx.createBufferSource();
         src.buffer = decodedBuffers[i];
         src.connect(audioCtx.destination);
-        if (i > startIdx) nextStartTime += 0.1;
+        if (i > startIdx) { const t = chunkBoundaries[i] || 'sentence'; nextStartTime += (BOUNDARY_SILENCE[t] || 0.3); }
         if (i === startIdx) {
             src.start(nextStartTime, offset);
             nextStartTime += decodedBuffers[i].duration - offset;
@@ -287,9 +301,22 @@ async function fetchAndScheduleChunk(jobId, index) {
     } else {
         scheduleBuffer(audioBuf, index);
     }
-
-    fetchedChunks++;
     return true;
+}
+
+async function fetchNewChunks(jobId, availableChunks) {
+    if (fetchingChunks) return;
+    fetchingChunks = true;
+    try {
+        while (fetchedChunks < availableChunks) {
+            const idx = fetchedChunks;
+            fetchedChunks++;  // claim slot before await
+            const ok = await fetchAndScheduleChunk(jobId, idx);
+            if (!ok) { fetchedChunks--; break; }
+        }
+    } finally {
+        fetchingChunks = false;
+    }
 }
 
 function showFinalPlayer(jobId, totalChunks, elapsed) {
@@ -320,17 +347,27 @@ function startPolling(jobId) {
 
             const total = d.total || '?';
             const chunks = d.chunks_done;
+            if (d.chunk_boundaries && d.chunk_boundaries.length) chunkBoundaries = d.chunk_boundaries;
 
-            // Fetch and schedule new chunks
+            // Fetch and schedule new chunks (guarded against concurrent polls)
             if (audioCtx) {
-                while (fetchedChunks < chunks) {
-                    const ok = await fetchAndScheduleChunk(jobId, fetchedChunks);
-                    if (!ok) break;
-                }
+                await fetchNewChunks(jobId, chunks);
             }
 
             if (!d.done) {
-                if (playbackStarted) {
+                if (d.current_phase && d.current_phase !== 'ready' && !d.total) {
+                    // Still in startup — show phase name
+                    const phaseLabels = {
+                        starting: 'starting...',
+                        tokenizer: 'loading tokenizer...',
+                        ref_codes: 'loading reference...',
+                        gpu_init: 'initializing GPU...',
+                        model_weights: 'uploading weights...',
+                        codec: 'loading codec...',
+                        ref_cache: 'building ref cache...',
+                    };
+                    setStatus(phaseLabels[d.current_phase] || ('loading: ' + d.current_phase));
+                } else if (playbackStarted) {
                     setStatus('generating... ' + chunks + '/' + total + ' chunks');
                 } else if (!audioCtx) {
                     setStatus('generating... ' + chunks + '/' + total + ' chunks (no audio — tap generate to listen)');
@@ -352,10 +389,7 @@ function startPolling(jobId) {
                     return;
                 }
                 if (audioCtx) {
-                    while (fetchedChunks < chunks) {
-                        const ok = await fetchAndScheduleChunk(jobId, fetchedChunks);
-                        if (!ok) break;
-                    }
+                    await fetchNewChunks(jobId, chunks);
                     if (!playbackStarted && pendingBuffers.length > 0) {
                         flushPending();
                     }
@@ -422,9 +456,11 @@ async function generate() {
     document.getElementById('pauseBtn').textContent = 'pause';
     isPaused = false;
     playbackStarted = false;
+    fetchingChunks = false;
     pendingBuffers = [];
     genDone = false;
     decodedBuffers = [];
+    chunkBoundaries = [];
     stopAllSources();
     stopScrubberLoop();
 
@@ -546,6 +582,9 @@ class TTSHandler(BaseHTTPRequestHandler):
             "tmp_dir": tmp_dir,
             "started": time.time(),
             "total_chunks": None,
+            "chunk_boundaries": [],  # list of boundary tags: "start","comma","sentence","newline"
+            "current_phase": "starting",
+            "phases": {},  # phase_name -> cumulative_ms
             "done": False,
             "returncode": None,
             "cancelled": False,
@@ -554,18 +593,40 @@ class TTSHandler(BaseHTTPRequestHandler):
         def _monitor():
             for line in proc.stdout:
                 line_str = line.decode("utf-8", errors="replace")
-                print(f"[{job_id}] {line_str}", end="")
+                tagged = f"[{job_id}] {line_str}"
+                print(tagged, end="")
+                with _log_lock:
+                    with open(LOG_FILE, "a") as lf:
+                        lf.write(tagged)
+                if line_str.startswith("[PHASE] "):
+                    try:
+                        parts = line_str.strip().split()
+                        phase_name = parts[1]
+                        phase_ms = parts[2].rstrip("ms")
+                        _jobs[job_id]["current_phase"] = phase_name
+                        _jobs[job_id]["phases"][phase_name] = float(phase_ms)
+                    except (ValueError, IndexError):
+                        pass
                 if "Chunked text:" in line_str:
                     try:
-                        n = int(line_str.split("Chunked text:")[1].split("chunks")[0].strip())
+                        rest = line_str.split("Chunked text:")[1]
+                        n = int(rest.split("chunks")[0].strip())
                         _jobs[job_id]["total_chunks"] = n
+                        # Parse boundary tags: "N chunks [start,sentence,comma,newline]"
+                        if "[" in rest and "]" in rest:
+                            tags_str = rest.split("[")[1].split("]")[0]
+                            _jobs[job_id]["chunk_boundaries"] = tags_str.split(",")
                     except (ValueError, IndexError):
                         pass
             proc.wait()
             _jobs[job_id]["done"] = True
             _jobs[job_id]["returncode"] = proc.returncode
             _gen_lock.release()
-            print(f"[{job_id}] Process exited with code {proc.returncode}")
+            exit_msg = f"[{job_id}] Process exited with code {proc.returncode}\n"
+            print(exit_msg, end="")
+            with _log_lock:
+                with open(LOG_FILE, "a") as lf:
+                    lf.write(exit_msg)
 
         threading.Thread(target=_monitor, daemon=True).start()
         self._json_response(202, {"job_id": job_id})
@@ -605,10 +666,13 @@ class TTSHandler(BaseHTTPRequestHandler):
             "job_id": job_id,
             "chunks_done": chunks_done,
             "total": job["total_chunks"],
+            "chunk_boundaries": job["chunk_boundaries"],
             "done": job["done"],
             "returncode": job["returncode"],
             "cancelled": job["cancelled"],
             "elapsed_s": round(time.time() - job["started"], 1),
+            "current_phase": job.get("current_phase", "starting"),
+            "phases": job.get("phases", {}),
         })
 
     def _serve_chunk(self, job_id, index):
@@ -634,7 +698,7 @@ class TTSHandler(BaseHTTPRequestHandler):
             self.send_error(404, "Unknown job")
             return
 
-        wav = _build_concat_wav(_jobs[job_id]["tmp_dir"])
+        wav = _build_concat_wav(_jobs[job_id]["tmp_dir"], _jobs[job_id].get("chunk_boundaries"))
         if not wav:
             self.send_error(404, "No audio yet")
             return
@@ -685,9 +749,16 @@ def main():
         print("Run: cd verify-weights && cargo build --release")
         return
 
+    # Clear log file on startup
+    LOG_FILE.write_text("")
     server = ThreadingHTTPServer(("0.0.0.0", PORT), TTSHandler)
     print(f"Fish TTS server on http://0.0.0.0:{PORT}")
     print(f"Binary: {BINARY}")
+    print(f"Log file: {LOG_FILE}")
+    print()
+    print("Grep diagnostics:")
+    print(f"  grep '\\[DIAG\\]' {LOG_FILE}")
+    print(f"  grep 'REF LEAK' {LOG_FILE}")
     print()
     print("Expose with:")
     print(f"  cloudflared tunnel --url http://localhost:{PORT}")
