@@ -12435,8 +12435,10 @@ fn run_generate(config: &GenerateConfig) {
     // ========== STEP 4B: GENERATE CHUNKS IN BATCHED TRIPLETS ==========
     // Batched decode: process up to 3 chunks simultaneously using bf16_matvec_batch3.
     // Weight reads are shared across batch elements (~3x effective throughput for weight-bound ops).
-    // Serialized DAC: only 1 DAC thread at a time to avoid dac_queue GPU contention (2.3x regression).
-    let mut pending_dac: Option<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = None;
+    // Concurrent DAC: spawn all 3 per-triplet DAC jobs without blocking.
+    // DAC uses gpu.dac_queue (separate from decode's gpu.queue) — no GPU contention.
+    // Old serialization (2.3x regression) was from CPU cblas_sgemm DAC; now GPU f16.
+    let mut pending_dacs: Vec<(usize, std::thread::JoinHandle<(Vec<f32>, f64)>)> = Vec::new();
 
     // Pre-allocate fast KV caches for all 3 batch elements (reused across triplets)
     let mut fast_kv_caches_0: Vec<GpuFastKvCache> = (0..N_FAST_LAYERS).map(|_| GpuFastKvCache::new(&gpu)).collect();
@@ -12484,10 +12486,8 @@ fn run_generate(config: &GenerateConfig) {
         println!("\n========== Triplet {}: chunks {:?} of {} (B={}) ==========",
             triplet_group_idx, chunk_indices.iter().map(|ci| ci + 1).collect::<Vec<usize>>(), chunks.len(), batch_size);
 
-        // NOTE: Do NOT collect pending_dac here — let it run concurrently with
-        // restore+prefill+decode. The collection happens in the element finalization
-        // loop (before spawning the next DAC), giving the background DAC the full
-        // triplet window to complete. DAC uses dac_queue, prefill uses gpu.queue.
+        // NOTE: All pending DACs run concurrently on dac_queue while decode uses gpu.queue.
+        // No collection here or in the element loop — all DACs collected after the main loop.
 
         // Per-element state arrays (indexed 0..batch_size)
         let mut elem_last_hidden: Vec<Vec<f32>> = Vec::new();
@@ -13019,23 +13019,7 @@ fn run_generate(config: &GenerateConfig) {
                 continue;
             }
 
-            // Collect previous pending DAC before spawning new one (serialized)
-            if let Some((prev_idx, handle)) = pending_dac.take() {
-                let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
-                println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
-                    prev_idx + 1, dac_ms, chunk_audio.len(),
-                    chunk_audio.len() as f64 / 44100.0);
-                if config.dump_chunks {
-                    if let Some(stats) = chunk_stats_list.iter_mut().find(|s| s.chunk_idx == prev_idx) {
-                        stats.dac_ms = dac_ms;
-                        stats.audio_samples = chunk_audio.len();
-                        stats.audio_duration_s = chunk_audio.len() as f64 / 44100.0;
-                    }
-                }
-                chunk_audio_results[prev_idx] = Some(chunk_audio);
-            }
-
-            // Spawn DAC decode on background thread
+            // Spawn DAC decode on background thread (non-blocking, concurrent with other DACs)
             let final_codes = elem_chunk_codes[elem].clone();
             let codec_clone = std::sync::Arc::clone(&codec);
             let gpu_clone = std::sync::Arc::clone(&gpu);
@@ -13073,27 +13057,29 @@ fn run_generate(config: &GenerateConfig) {
                 }
                 (audio, dac_ms)
             });
-            pending_dac = Some((chunk_idx, handle));
+            pending_dacs.push((chunk_idx, handle));
         }
 
         triplet_group_idx += 1;
     }
 
-    // Collect final pending DAC result
-    if let Some((prev_idx, handle)) = pending_dac.take() {
-        println!("\n  Collecting final DAC result...");
-        let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
-        println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
-            prev_idx + 1, dac_ms, chunk_audio.len(),
-            chunk_audio.len() as f64 / 44100.0);
-        if config.dump_chunks {
-            if let Some(stats) = chunk_stats_list.iter_mut().find(|s| s.chunk_idx == prev_idx) {
-                stats.dac_ms = dac_ms;
-                stats.audio_samples = chunk_audio.len();
-                stats.audio_duration_s = chunk_audio.len() as f64 / 44100.0;
+    // Collect all pending DAC results
+    if !pending_dacs.is_empty() {
+        println!("\n  Collecting {} pending DAC results...", pending_dacs.len());
+        for (prev_idx, handle) in pending_dacs.drain(..) {
+            let (chunk_audio, dac_ms) = handle.join().expect("DAC background thread panicked");
+            println!("  [Pipeline] Chunk {} DAC completed: {:.0}ms -> {} samples ({:.1}s)",
+                prev_idx + 1, dac_ms, chunk_audio.len(),
+                chunk_audio.len() as f64 / 44100.0);
+            if config.dump_chunks {
+                if let Some(stats) = chunk_stats_list.iter_mut().find(|s| s.chunk_idx == prev_idx) {
+                    stats.dac_ms = dac_ms;
+                    stats.audio_samples = chunk_audio.len();
+                    stats.audio_duration_s = chunk_audio.len() as f64 / 44100.0;
+                }
             }
+            chunk_audio_results[prev_idx] = Some(chunk_audio);
         }
-        chunk_audio_results[prev_idx] = Some(chunk_audio);
     }
 
     // Assemble all_audio in ORIGINAL chunk order (not sorted decode order)
