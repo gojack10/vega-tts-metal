@@ -12400,6 +12400,7 @@ fn run_generate(config: &GenerateConfig) {
         let mut elem_effective_max: Vec<usize> = Vec::new();
         let mut elem_min_tokens: Vec<usize> = Vec::new();
         let mut elem_restore_prefill_ms: Vec<f64> = Vec::new();
+        let mut elem_dac_spawned: Vec<bool> = vec![false; batch_size];
         const MAX_REPEAT: usize = 20;
 
         let _triplet_start_time = Instant::now();
@@ -12585,6 +12586,48 @@ fn run_generate(config: &GenerateConfig) {
                 } else {
                     0i64
                 };
+            }
+
+            // Spawn DAC immediately for any newly-finished elements (mid-decode)
+            for &elem in &active_elems {
+                if elem_finished[elem] && !elem_dac_spawned[elem] && !elem_chunk_codes[elem].is_empty() {
+                    let final_codes = elem_chunk_codes[elem].clone();
+                    let codec_clone = std::sync::Arc::clone(&codec);
+                    let gpu_clone = std::sync::Arc::clone(&gpu);
+                    let dac_cache_clone = std::sync::Arc::clone(&dac_cache);
+                    let dac_start = Instant::now();
+                    let chunk_idx = chunk_indices[elem];
+                    println!("  [Pipeline] Early DAC spawn for chunk {} at step {} (mid-decode)...", chunk_idx + 1, step);
+                    let dump_dir_clone = dump_dir.clone();
+                    let do_dump = config.dump_chunks;
+                    let dac_chunk_idx = chunk_idx;
+                    let dac_num_steps = elem_chunk_codes[elem].len();
+                    let handle = std::thread::spawn(move || {
+                        let audio = dac_decode_gpu_f16(&final_codes, &codec_clone, &gpu_clone, true, &dac_cache_clone);
+                        let dac_ms = dac_start.elapsed().as_secs_f64() * 1000.0;
+                        {
+                            let peak_abs = audio.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+                            let trailing_near_zero = audio.iter().rev().take_while(|&&s| s.abs() < 0.001).count();
+                            println!("  [DEBUG-DAC] Chunk {} => {} codebook steps -> {} samples ({:.2}s) | peak={:.4} | trailing_silent={} ({:.2}s)",
+                                dac_chunk_idx + 1, dac_num_steps, audio.len(),
+                                audio.len() as f64 / 44100.0,
+                                peak_abs, trailing_near_zero,
+                                trailing_near_zero as f64 / 44100.0);
+                        }
+                        if do_dump {
+                            let chunk_wav_path = dump_dir_clone.join(format!("chunk_{:02}.wav", dac_chunk_idx));
+                            write_wav(&chunk_wav_path, &audio, 44100);
+                            if let Ok(meta) = std::fs::metadata(&chunk_wav_path) {
+                                println!("  [dump-chunks] Wrote {} ({} bytes)", chunk_wav_path.display(), meta.len());
+                            } else {
+                                println!("  [dump-chunks] Wrote {}", chunk_wav_path.display());
+                            }
+                        }
+                        (audio, dac_ms)
+                    });
+                    pending_dacs.push((chunk_idx, handle));
+                    elem_dac_spawned[elem] = true;
+                }
             }
 
             // Recount active after sampling (some may have finished)
@@ -12914,6 +12957,11 @@ fn run_generate(config: &GenerateConfig) {
 
             if elem_chunk_codes[elem].is_empty() {
                 println!("  WARNING: No codes generated for chunk {}!", chunk_idx + 1);
+                continue;
+            }
+
+            // Skip DAC spawn if already spawned mid-decode (Area 62: per-element early spawning)
+            if elem_dac_spawned[elem] {
                 continue;
             }
 
