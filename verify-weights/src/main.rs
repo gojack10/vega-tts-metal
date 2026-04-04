@@ -12074,6 +12074,278 @@ fn expand_code_for_speech(text: &str) -> String {
     out
 }
 
+fn number_to_words(n: u64) -> String {
+    if n == 0 {
+        return "zero".to_string();
+    }
+    const ONES: &[&str] = &[
+        "", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen",
+    ];
+    const TENS: &[&str] = &[
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+
+    fn chunk(n: u64) -> String {
+        if n == 0 {
+            return String::new();
+        }
+        if n < 20 {
+            return ONES[n as usize].to_string();
+        }
+        if n < 100 {
+            let t = TENS[(n / 10) as usize];
+            let r = n % 10;
+            if r == 0 { t.to_string() } else { format!("{}-{}", t, ONES[r as usize]) }
+        } else {
+            let h = ONES[(n / 100) as usize];
+            let r = n % 100;
+            if r == 0 {
+                format!("{} hundred", h)
+            } else {
+                format!("{} hundred {}", h, chunk(r))
+            }
+        }
+    }
+
+    const SCALES: &[&str] = &["", "thousand", "million", "billion", "trillion"];
+    let mut parts: Vec<String> = Vec::new();
+    let mut remaining = n;
+    let mut scale_idx = 0;
+    while remaining > 0 && scale_idx < SCALES.len() {
+        let group = remaining % 1000;
+        if group > 0 {
+            let w = chunk(group);
+            if SCALES[scale_idx].is_empty() {
+                parts.push(w);
+            } else {
+                parts.push(format!("{} {}", w, SCALES[scale_idx]));
+            }
+        }
+        remaining /= 1000;
+        scale_idx += 1;
+    }
+    parts.reverse();
+    parts.join(" ")
+}
+
+fn year_to_words(n: u64) -> String {
+    // 2000 → "two thousand", 2001-2009 → "two thousand one", etc.
+    if n % 100 == 0 {
+        let hi = n / 100;
+        return format!("{} hundred", number_to_words(hi));
+    }
+    if (2000..2010).contains(&n) {
+        return number_to_words(n);
+    }
+    // 2025 → "twenty twenty-five", 1984 → "nineteen eighty-four"
+    let hi = n / 100;
+    let lo = n % 100;
+    format!("{} {}", number_to_words(hi), number_to_words(lo))
+}
+
+fn expand_numbers_for_speech(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut i = 0;
+
+    let is_word_boundary = |idx: usize| -> bool {
+        idx >= len || !(chars[idx].is_alphanumeric() || chars[idx] == '_')
+    };
+    let was_word_boundary = |idx: usize| -> bool {
+        idx == 0 || !(chars[idx - 1].is_alphanumeric() || chars[idx - 1] == '_')
+    };
+
+    while i < len {
+        // --- $NUMBER patterns ---
+        if chars[i] == '$' && i + 1 < len && chars[i + 1].is_ascii_digit() && was_word_boundary(i) {
+            i += 1; // skip $
+            // Parse the number (with optional commas)
+            let mut num_str = String::new();
+            while i < len && (chars[i].is_ascii_digit() || chars[i] == ',') {
+                if chars[i] != ',' {
+                    num_str.push(chars[i]);
+                }
+                i += 1;
+            }
+            // Check for optional decimal (e.g. $4.5M)
+            let mut has_decimal = false;
+            let mut decimal_str = String::new();
+            if i < len && chars[i] == '.' && i + 1 < len && chars[i + 1].is_ascii_digit() {
+                has_decimal = true;
+                i += 1; // skip dot
+                while i < len && chars[i].is_ascii_digit() {
+                    decimal_str.push(chars[i]);
+                    i += 1;
+                }
+            }
+            // Check for K/M/B/T suffix
+            let suffix_word = if i < len && is_word_boundary(i + 1) {
+                match chars[i] {
+                    'K' | 'k' => { i += 1; Some("thousand") }
+                    'M' | 'm' => { i += 1; Some("million") }
+                    'B' | 'b' => { i += 1; Some("billion") }
+                    'T' | 't' => { i += 1; Some("trillion") }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Ok(n) = num_str.parse::<u64>() {
+                let words = if has_decimal && suffix_word.is_some() {
+                    // "$4.5M" → "four point five million"
+                    format!("{} point {} {}", number_to_words(n), number_to_words(decimal_str.parse::<u64>().unwrap_or(0)), suffix_word.unwrap())
+                } else if let Some(sw) = suffix_word {
+                    format!("{} {}", number_to_words(n), sw)
+                } else {
+                    number_to_words(n)
+                };
+                out.push_str(&words);
+                out.push_str(" dollars");
+            }
+            continue;
+        }
+
+        // --- Y1, Y2, etc. (year abbreviation) ---
+        if chars[i] == 'Y' && i + 1 < len && chars[i + 1].is_ascii_digit() && was_word_boundary(i) {
+            let start = i + 1;
+            let mut end = start;
+            while end < len && chars[end].is_ascii_digit() && end - start < 2 {
+                end += 1;
+            }
+            if end > start && is_word_boundary(end) {
+                let num: u64 = chars[start..end].iter().collect::<String>().parse().unwrap_or(0);
+                out.push_str("year ");
+                out.push_str(&number_to_words(num));
+                i = end;
+                continue;
+            }
+        }
+
+        // --- Standalone numbers ---
+        if chars[i].is_ascii_digit() && was_word_boundary(i) {
+            // Accumulate digits and commas
+            let start = i;
+            let mut num_str = String::new();
+            let mut raw = String::new();
+            let mut valid_commas = true;
+            while i < len && (chars[i].is_ascii_digit() || chars[i] == ',') {
+                raw.push(chars[i]);
+                if chars[i] != ',' {
+                    num_str.push(chars[i]);
+                }
+                i += 1;
+            }
+            // Trailing comma is punctuation, not part of number
+            if raw.ends_with(',') {
+                i -= 1;
+                raw.pop();
+                // re-parse without trailing comma
+                num_str.clear();
+                for c in raw.chars() {
+                    if c != ',' { num_str.push(c); }
+                }
+            }
+            // Validate comma grouping (reject "1,00" but accept "1,000")
+            if raw.contains(',') {
+                let parts: Vec<&str> = raw.split(',').collect();
+                for (pi, part) in parts.iter().enumerate() {
+                    if pi == 0 {
+                        if part.is_empty() || part.len() > 3 { valid_commas = false; }
+                    } else if part.len() != 3 {
+                        valid_commas = false;
+                    }
+                }
+                if !valid_commas {
+                    // Not a grouped number — emit raw text
+                    out.push_str(&raw);
+                    continue;
+                }
+            }
+
+            // Check for decimal
+            let mut has_decimal = false;
+            let mut decimal_str = String::new();
+            if i < len && chars[i] == '.' && i + 1 < len && chars[i + 1].is_ascii_digit() {
+                has_decimal = true;
+                i += 1; // skip dot
+                while i < len && chars[i].is_ascii_digit() {
+                    decimal_str.push(chars[i]);
+                    i += 1;
+                }
+            }
+
+            // Check for K/M/B/T suffix
+            let suffix_word = if i < len && is_word_boundary(i + 1) {
+                match chars[i] {
+                    'K' | 'k' => { i += 1; Some("thousand") }
+                    'M' | 'm' => { i += 1; Some("million") }
+                    'B' | 'b' => { i += 1; Some("billion") }
+                    'T' | 't' => { i += 1; Some("trillion") }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            // Check for % suffix
+            let has_percent = if suffix_word.is_none() && i < len && chars[i] == '%' {
+                i += 1;
+                true
+            } else {
+                false
+            };
+
+            if !is_word_boundary(i) {
+                // Not a standalone number (e.g. "abc123def") — emit raw
+                out.push_str(&chars[start..i].iter().collect::<String>());
+                continue;
+            }
+
+            if let Ok(n) = num_str.parse::<u64>() {
+                let words = if has_decimal && suffix_word.is_some() {
+                    format!("{} point {} {}", number_to_words(n), number_to_words(decimal_str.parse::<u64>().unwrap_or(0)), suffix_word.unwrap())
+                } else if let Some(sw) = suffix_word {
+                    format!("{} {}", number_to_words(n), sw)
+                } else if !has_decimal && n >= 1900 && n <= 2099 && num_str.len() == 4 && !raw.contains(',') {
+                    // Year-like 4-digit number
+                    year_to_words(n)
+                } else if has_decimal {
+                    // "3.14" → "three point one four"
+                    let digit_words: Vec<&str> = decimal_str.chars().map(|c| {
+                        match c {
+                            '0' => "zero", '1' => "one", '2' => "two", '3' => "three",
+                            '4' => "four", '5' => "five", '6' => "six", '7' => "seven",
+                            '8' => "eight", '9' => "nine", _ => "",
+                        }
+                    }).collect();
+                    format!("{} point {}", number_to_words(n), digit_words.join(" "))
+                } else {
+                    number_to_words(n)
+                };
+
+                if has_percent {
+                    out.push_str(&words);
+                    out.push_str(" percent");
+                } else {
+                    out.push_str(&words);
+                }
+            } else {
+                // Number too large for u64 — emit raw
+                out.push_str(&chars[start..i].iter().collect::<String>());
+            }
+            continue;
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Sentinel character marking a comma-origin sentence split.
 /// split_comma_heavy replaces every 2nd comma with this; chunk_text splits on it
 /// and assigns ChunkBoundary::Comma instead of Sentence.
@@ -12183,6 +12455,9 @@ fn sanitize_for_speech(text: &str) -> String {
 
         // Expand file paths and code identifiers for speech
         let spoken = expand_code_for_speech(&out);
+
+        // Expand numbers, currencies, percentages for speech
+        let spoken = expand_numbers_for_speech(&spoken);
 
         // Final pass: remove non-speech characters.
         // Keep: letters, digits, basic punctuation (.,:;!?'"()-), whitespace, em/en dash
@@ -13861,7 +14136,7 @@ fn run_generate(config: &GenerateConfig) {
             println!("  [DEBUG-TOKENS] chunk {}: {} text tokens, ids: {:?}", chunk_idx + 1, text_len, &text_tokens);
             elem_text_len.push(text_len);
 
-            let chunk_max_tokens = (chunk_text.len() as f64 * 2.5).max(50.0) as usize;
+            let chunk_max_tokens = (chunk_text.len() as f64 * 4.0).max(50.0) as usize;
             elem_effective_max.push(chunk_max_tokens.min(config.max_tokens));
             // Suppress <im_end> until enough tokens to cover the text (~1.0 tokens/char).
             let min_toks = (chunk_text.len() as f64 * 1.2).max(10.0) as usize;
@@ -15257,7 +15532,7 @@ fn run_stream(config: &GenerateConfig) {
         let min_tokens = (chunk_text_str.len() as f64 * 1.2).max(10.0) as usize;
         let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
-        let chunk_max_tokens = (chunk_text_str.len() as f64 * 2.5).max(50.0) as usize;
+        let chunk_max_tokens = (chunk_text_str.len() as f64 * 4.0).max(50.0) as usize;
         let effective_max = chunk_max_tokens.min(config.max_tokens);
         {
             let truncated: String = if chunk_text_str.len() > 60 { format!("{}...", &chunk_text_str[..57]) } else { chunk_text_str.to_string() };
