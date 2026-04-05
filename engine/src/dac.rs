@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::gpu::*;
 use crate::llm_ops::*;
 use crate::weights::*;
-use crate::NUM_CODEBOOKS;
+use crate::llm_fast::NUM_CODEBOOKS;
 
 /// Pre-cached DAC decoder weights: ALL weights pre-converted to f16 and uploaded as GPU buffers.
 /// Created once at startup, reused for every DAC decode call. Eliminates per-call CPU→GPU weight
