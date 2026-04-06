@@ -675,8 +675,12 @@ pub fn run_generate(config: &GenerateConfig) {
 
             let chunk_max_tokens = (chunk_text.len() as f64 * 4.0).max(50.0) as usize;
             elem_effective_max.push(chunk_max_tokens.min(config.max_tokens));
-            // Suppress <im_end> until enough tokens to cover the text (~1.0 tokens/char).
-            let min_toks = (chunk_text.len() as f64 * 1.2).max(10.0) as usize;
+            // Suppress <im_end> only for genuinely premature stops.
+            // Natural ratio is ~1.2 tokens/char. Higher floors (e.g. 1.2x) force
+            // the model past natural sentence ends, corrupting its internal stopping
+            // dynamics — it adapts to suppression and overshoots by 2x.
+            // 0.4x only catches true misfires (<1/3 of expected output).
+            let min_toks = (chunk_text.len() as f64 * 0.4).max(10.0) as usize;
             elem_min_tokens.push(min_toks);
             let truncated_text: String = if chunk_text.len() > 60 { format!("{}...", &chunk_text[..57]) } else { chunk_text.to_string() };
             println!("  [DIAG] chunk={} chars={} min_tokens={} max_tokens={} text=\"{}\"",
@@ -770,6 +774,11 @@ pub fn run_generate(config: &GenerateConfig) {
 
                 let logits = &mut elem_current_logits[elem];
                 if step < elem_min_tokens[elem] {
+                    let im_end_logit = logits[tokenizer.im_end_id - TRIM_OFFSET];
+                    if im_end_logit > 0.0 {
+                        println!("  [B{}] chunk={} step={}: SUPPRESSED im_end (logit={:.2}, min_tokens={})",
+                            elem, chunk_indices[elem] + 1, step, im_end_logit, elem_min_tokens[elem]);
+                    }
                     logits[tokenizer.im_end_id - TRIM_OFFSET] = f32::NEG_INFINITY;
                 }
 
@@ -2066,7 +2075,7 @@ pub fn run_stream(config: &GenerateConfig) {
         let mut last_semantic: usize = 0;
         let mut repeat_count: usize = 0;
         const MAX_REPEAT: usize = 20;
-        let min_tokens = (chunk_text_str.len() as f64 * 1.2).max(10.0) as usize;
+        let min_tokens = (chunk_text_str.len() as f64 * 0.4).max(10.0) as usize;
         let mut prev_tokens_2d: Vec<Vec<usize>> = vec![Vec::new(); NUM_CODEBOOKS + 1];
 
         let chunk_max_tokens = (chunk_text_str.len() as f64 * 4.0).max(50.0) as usize;
@@ -2081,6 +2090,11 @@ pub fn run_stream(config: &GenerateConfig) {
         let mut reached_end = false;
         for step in 0..effective_max {
             if step < min_tokens {
+                let im_end_logit = current_logits[tokenizer.im_end_id - TRIM_OFFSET];
+                if im_end_logit > 0.0 {
+                    println!("  [chunk={}] step={}: SUPPRESSED im_end (logit={:.2}, min_tokens={})",
+                        chunk_idx + 1, step, im_end_logit, min_tokens);
+                }
                 current_logits[tokenizer.im_end_id - TRIM_OFFSET] = f32::NEG_INFINITY;
             }
 
