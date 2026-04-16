@@ -718,9 +718,23 @@ pub fn expand_numbers_for_speech(text: &str) -> String {
 /// and assigns ChunkBoundary::Comma instead of Sentence.
 pub const COMMA_SPLIT_SENTINEL: char = '\x01';
 
+/// Sentences longer than this with 0 or 1 commas get force-split.
+/// Below this threshold the model handles single-sentence chunks reliably;
+/// above it, the model often emits <im_end> early and truncates the audio.
+const LONG_SENTENCE_THRESHOLD: usize = 140;
+
+/// Minimum length (in chars) of either half after a force-split, so we don't
+/// produce stub chunks like "and X." from a slightly-too-long sentence.
+const MIN_SPLIT_HALF: usize = 30;
+
 /// In sentences with more than one comma, replace every 2nd comma with the sentinel.
 /// e.g. "so, if i say this, then this, then this, all after this."
 ///    -> "so, if i say this\x01 then this, then this\x01 all after this."
+///
+/// Long sentences (>140 chars) with 0 or 1 commas also get force-split:
+///   - 1 comma  -> split at the comma
+///   - 0 commas -> split before " and " / " but " closest to the midpoint
+/// (Both halves must be >=30 chars; otherwise the sentence passes through whole.)
 pub fn split_comma_heavy(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -743,6 +757,7 @@ pub fn split_comma_heavy(text: &str) -> String {
         if is_end {
             let sentence = &chars[sentence_start..i];
             let comma_count = sentence.iter().filter(|&&c| c == ',').count();
+            let is_long = sentence.len() > LONG_SENTENCE_THRESHOLD;
 
             if comma_count > 1 {
                 let mut nth = 0;
@@ -755,6 +770,26 @@ pub fn split_comma_heavy(text: &str) -> String {
                         }
                         nth += 1;
                     } else {
+                        result.push(c);
+                    }
+                }
+            } else if is_long && comma_count <= 1 {
+                // Long sentence with 0 or 1 commas: pick the best split point
+                // among the (optional) comma and any " and " / " but ", closest
+                // to the midpoint with both halves >= MIN_SPLIT_HALF chars.
+                if let Some((split_idx, replace_len)) = find_long_sentence_split(sentence) {
+                    let mut j = 0;
+                    while j < sentence.len() {
+                        if j == split_idx {
+                            result.push(COMMA_SPLIT_SENTINEL);
+                            j += replace_len; // skip the replaced char(s) (comma, or leading space of conjunction)
+                        } else {
+                            result.push(sentence[j]);
+                            j += 1;
+                        }
+                    }
+                } else {
+                    for &c in sentence {
                         result.push(c);
                     }
                 }
@@ -773,6 +808,77 @@ pub fn split_comma_heavy(text: &str) -> String {
     }
 
     result
+}
+
+/// Find the best split point in a long sentence with 0 or 1 commas.
+/// Considers (a) the single comma if any, (b) " and ", (c) " but ".
+/// Picks the candidate closest to the midpoint where both halves are
+/// at least MIN_SPLIT_HALF chars.
+///
+/// Returns Some((index_to_replace, replace_len)) where `index_to_replace`
+/// is the position in `sentence` of the char(s) the sentinel will replace,
+/// and `replace_len` is how many chars to consume (1 for comma, 1 for the
+/// leading space of " and "/" but " — the trailing space of the conjunction
+/// stays so that "and"/"but" is preserved at the start of the next chunk).
+fn find_long_sentence_split(sentence: &[char]) -> Option<(usize, usize)> {
+    let len = sentence.len();
+    let mid = len / 2;
+    let conjunctions: [&[char]; 2] = [
+        &[' ', 'a', 'n', 'd', ' '],
+        &[' ', 'b', 'u', 't', ' '],
+    ];
+
+    // Track the candidate closest to the midpoint.
+    let mut best: Option<(usize, usize, usize)> = None; // (distance, index, replace_len)
+
+    let mut consider = |idx: usize, replace_len: usize, best: &mut Option<(usize, usize, usize)>| {
+        // After the split: left = sentence[..idx], right = sentence[idx + replace_len ..]
+        // Trim leading space on the right side for the length check (chunker trims anyway).
+        let left_len = idx;
+        let mut right_start = idx + replace_len;
+        while right_start < len && sentence[right_start] == ' ' {
+            right_start += 1;
+        }
+        let right_len = len - right_start;
+        if left_len >= MIN_SPLIT_HALF && right_len >= MIN_SPLIT_HALF {
+            let dist = if idx > mid { idx - mid } else { mid - idx };
+            if best.map_or(true, |(d, _, _)| dist < d) {
+                *best = Some((dist, idx, replace_len));
+            }
+        }
+    };
+
+    // (a) The single comma, if any.
+    for (i, &c) in sentence.iter().enumerate() {
+        if c == ',' {
+            consider(i, 1, &mut best);
+        }
+    }
+
+    // (b)/(c) Conjunctions: replace the leading space only, so "and"/"but"
+    // starts the next chunk.
+    for conj in conjunctions.iter() {
+        let conj_len = conj.len();
+        if len < conj_len {
+            continue;
+        }
+        let mut i = 0;
+        while i + conj_len <= len {
+            let mut matches = true;
+            for k in 0..conj_len {
+                if sentence[i + k] != conj[k] {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches {
+                consider(i, 1, &mut best);
+            }
+            i += 1;
+        }
+    }
+
+    best.map(|(_, idx, rl)| (idx, rl))
 }
 
 pub fn sanitize_for_speech(text: &str) -> String {

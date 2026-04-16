@@ -132,3 +132,11 @@ export/t6/
 
 # Chunked output logs
 chunks.jsonl
+
+# Local dev scripts (uploads, layer dumps)
+tools/upload.py
+engine/tools/upload.py
+tools/dump_*.py
+
+# Local scratch notes
+message.txt

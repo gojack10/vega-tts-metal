@@ -682,7 +682,11 @@ pub fn run_generate(config: &GenerateConfig) {
             // 0.4x only catches true misfires (<1/3 of expected output).
             let min_toks = (chunk_text.len() as f64 * 0.4).max(10.0) as usize;
             elem_min_tokens.push(min_toks);
-            let truncated_text: String = if chunk_text.len() > 60 { format!("{}...", &chunk_text[..57]) } else { chunk_text.to_string() };
+            let truncated_text: String = if chunk_text.chars().count() > 60 {
+                format!("{}...", chunk_text.chars().take(57).collect::<String>())
+            } else {
+                chunk_text.to_string()
+            };
             println!("  [DIAG] chunk={} chars={} min_tokens={} max_tokens={} text=\"{}\"",
                 chunk_idx + 1, chunk_text.len(), min_toks, chunk_max_tokens.min(config.max_tokens), truncated_text);
 
@@ -2081,7 +2085,11 @@ pub fn run_stream(config: &GenerateConfig) {
         let chunk_max_tokens = (chunk_text_str.len() as f64 * 4.0).max(50.0) as usize;
         let effective_max = chunk_max_tokens.min(config.max_tokens);
         {
-            let truncated: String = if chunk_text_str.len() > 60 { format!("{}...", &chunk_text_str[..57]) } else { chunk_text_str.to_string() };
+            let truncated: String = if chunk_text_str.chars().count() > 60 {
+                format!("{}...", chunk_text_str.chars().take(57).collect::<String>())
+            } else {
+                chunk_text_str.to_string()
+            };
             println!("  [DIAG] chunk={} chars={} min_tokens={} max_tokens={} text=\"{}\"",
                 chunk_idx + 1, chunk_text_str.len(), min_tokens, effective_max, truncated);
         }

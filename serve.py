@@ -23,8 +23,8 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parent
-BINARY = str(ROOT / "verify-weights" / "target" / "release" / "verify-weights")
-WORK_DIR = str(ROOT / "verify-weights")
+BINARY = str(ROOT / "engine" / "target" / "release" / "engine")
+WORK_DIR = str(ROOT / "engine")
 LOG_FILE = ROOT / "tts_debug.log"
 PORT = 8787
 
@@ -746,7 +746,7 @@ class TTSHandler(BaseHTTPRequestHandler):
 def main():
     if not Path(BINARY).exists():
         print(f"ERROR: Binary not found at {BINARY}")
-        print("Run: cd verify-weights && cargo build --release")
+        print("Run: cd engine && cargo build --release")
         return
 
     # Clear log file on startup
