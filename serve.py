@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = []
 # ///
-"""Ad-hoc TTS server for Fish Speech. Seamless chunk-streaming to iOS Safari.
+"""Ad-hoc TTS server for VEGA TTS METAL. Seamless chunk-streaming to iOS Safari.
 
 Usage:
     uv run serve.py
@@ -69,7 +69,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fish TTS</title>
+<title>VEGA TTS METAL</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&display=swap" rel="stylesheet">
@@ -112,7 +112,7 @@ textarea::placeholder { color: var(--fg2); font-style: italic; }
 </style>
 </head>
 <body>
-<h1>> Fish TTS</h1>
+<h1>> VEGA TTS METAL</h1>
 <textarea id="text" placeholder="paste text here..."></textarea>
 <button class="btn" id="genBtn" onclick="handleGenBtn()">generate</button>
 <button class="btn" id="pauseBtn" onclick="togglePause()">pause</button>
@@ -752,7 +752,7 @@ def main():
     # Clear log file on startup
     LOG_FILE.write_text("")
     server = ThreadingHTTPServer(("0.0.0.0", PORT), TTSHandler)
-    print(f"Fish TTS server on http://0.0.0.0:{PORT}")
+    print(f"VEGA TTS METAL server on http://0.0.0.0:{PORT}")
     print(f"Binary: {BINARY}")
     print(f"Log file: {LOG_FILE}")
     print()
