@@ -31,6 +31,7 @@ PORT = 8787
 _gen_lock = threading.Lock()
 _jobs: dict = {}
 _log_lock = threading.Lock()
+_latest_job_id: str | None = None
 
 
 ## Silence gaps (seconds) by boundary tag — must match ChunkBoundary in main.rs
@@ -116,6 +117,7 @@ textarea::placeholder { color: var(--fg2); font-style: italic; }
 <textarea id="text" placeholder="paste text here..."></textarea>
 <button class="btn" id="genBtn" onclick="handleGenBtn()">generate</button>
 <button class="btn" id="pauseBtn" onclick="togglePause()">pause</button>
+<button class="btn" id="debugBtn" onclick="copyDebugLogs()" style="font-size:0.6rem;margin-top:4px;padding:4px;color:var(--fg2);background:var(--bg1);border-color:var(--accent);">copy logs</button>
 <div id="status"></div>
 <div id="progressWrap"><div id="progressBar"></div></div>
 <div id="scrubber">
@@ -131,6 +133,37 @@ textarea::placeholder { color: var(--fg2); font-style: italic; }
 </div>
 
 <script>
+// Console log capture for mobile debugging
+let _consoleLogs = [];
+let _consoleErrors = [];
+(function() {
+    const origLog = console.log;
+    const origError = console.error;
+    const origWarn = console.warn;
+    console.log = function() {
+        _consoleLogs.push(Array.from(arguments).join(' '));
+        if (_consoleLogs.length > 200) _consoleLogs.shift();
+        return origLog.apply(console, arguments);
+    };
+    console.error = function() {
+        _consoleErrors.push(Array.from(arguments).join(' '));
+        if (_consoleErrors.length > 100) _consoleErrors.shift();
+        return origError.apply(console, arguments);
+    };
+    console.warn = function() {
+        _consoleLogs.push('[WARN] ' + Array.from(arguments).join(' '));
+        if (_consoleLogs.length > 200) _consoleLogs.shift();
+        return origWarn.apply(console, arguments);
+    };
+    // Capture unhandled errors
+    window.onerror = function(msg, url, line) {
+        _consoleErrors.push('Uncaught: ' + msg + ' at ' + line);
+    };
+    window.addEventListener('unhandledrejection', function(e) {
+        _consoleErrors.push('Unhandled promise: ' + e.reason);
+    });
+})();
+
 let audioCtx = null;
 let fetchedChunks = 0;
 let fetchingChunks = false;
@@ -141,6 +174,8 @@ let pollTimer = null;
 let rafId = null;
 let isPaused = false;
 let currentJobId = null;
+let listenMode = false;
+let latestTimer = null;
 const BUFFER_CHUNKS = 2;
 let pendingBuffers = [];
 let playbackStarted = false;
@@ -156,6 +191,20 @@ function fmt(sec) {
     const m = Math.floor(sec / 60);
     const s = Math.floor(sec % 60);
     return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function copyDebugLogs() {
+    const logs = '=== ERRORS ===\n' + _consoleErrors.join('\n') + '\n\n=== LOGS ===\n' + _consoleLogs.slice(-50).join('\n');
+    // Use textarea trick for iOS Safari
+    const ta = document.createElement('textarea');
+    ta.value = logs;
+    document.body.appendChild(ta);
+    ta.style.position = 'fixed';
+    ta.style.left = '-999px';
+    ta.select();
+    try { document.execCommand('copy'); } catch(e) {}
+    document.body.removeChild(ta);
+    setStatus('logs copied (' + _consoleErrors.length + ' errors, ' + _consoleLogs.length + ' lines)');
 }
 
 function setStatus(msg) { document.getElementById('status').textContent = msg; }
@@ -321,7 +370,11 @@ async function fetchNewChunks(jobId, availableChunks) {
 
 function showFinalPlayer(jobId, totalChunks, elapsed) {
     document.getElementById('replayWrap').style.display = 'block';
-    document.getElementById('replay').src = '/audio/' + jobId;
+    const audio = document.getElementById('replay');
+    // Don't disrupt an active client-side stream (blob URL) or live stream
+    if (audio.src && !audio.src.startsWith('blob:') && !audio.src.includes('/live/')) {
+        audio.src = '/audio/' + jobId;
+    }
     document.getElementById('replayLabel').textContent =
         'Complete: ' + totalChunks + ' chunks in ' + elapsed + 's';
 }
@@ -370,7 +423,12 @@ function startPolling(jobId) {
                 } else if (playbackStarted) {
                     setStatus('generating... ' + chunks + '/' + total + ' chunks');
                 } else if (!audioCtx) {
-                    setStatus('generating... ' + chunks + '/' + total + ' chunks (no audio — tap generate to listen)');
+                    if (!listenMode && !genDone) {
+                        listenMode = true;
+                        document.getElementById('pauseBtn').style.display = 'none';
+                        showListenButton();
+                    }
+                    setStatus('generating... ' + chunks + '/' + total + ' chunks (tap listen to hear)');
                 }
                 setProgress(d.total ? chunks / d.total : 0);
             } else {
@@ -423,8 +481,165 @@ function setGenBtn(mode) {
     }
 }
 
+function showListenButton() {
+    const btn = document.getElementById('genBtn');
+    btn.textContent = 'listen';
+    btn.classList.add('cancel-mode');
+    btn.disabled = false;
+}
+
+function hideListenButton() {
+    const btn = document.getElementById('genBtn');
+    btn.textContent = 'generate';
+    btn.classList.remove('cancel-mode');
+    btn.disabled = false;
+}
+
+async function listen() {
+    listenMode = false;
+    if (genDone) { hideListenButton(); return; }
+    hideListenButton();
+    document.getElementById('pauseBtn').style.display = 'none';
+    document.getElementById('replayWrap').style.display = 'block';
+    setStatus('streaming...');
+    startClientSideStream(currentJobId);
+}
+
+// --- Client-side WAV builder for gapless background audio on Safari ---
+// Fetch individual chunks, build a complete WAV Blob, play via <audio>.
+// Only refresh when new chunks arrive AND playback is near the end.
+let audioChunks = [];
+let oldBlobUrl = null;
+let streamRefreshTimer = null;
+
+function concatU8(a, b) {
+    const c = new Uint8Array(a.length + b.length);
+    c.set(a, 0);
+    c.set(b, a.length);
+    return c;
+}
+
+function buildWavHeader(pcmLen) {
+    const h = new ArrayBuffer(44);
+    const v = new DataView(h);
+    const totalLen = 36 + pcmLen;
+    writeStr(v, 0, 'RIFF');
+    v.setUint32(4, totalLen, true);
+    writeStr(v, 8, 'WAVE');
+    writeStr(v, 12, 'fmt ');
+    v.setUint32(16, 16, true);  // chunk size
+    v.setUint16(20, 1, true);   // PCM
+    v.setUint16(22, 1, true);   // mono
+    v.setUint32(24, 44100, true);
+    v.setUint32(28, 88200, true); // byte rate
+    v.setUint16(32, 2, true);   // block align
+    v.setUint16(34, 16, true);  // bits per sample
+    writeStr(v, 36, 'data');
+    v.setUint32(40, pcmLen, true);
+    return new Uint8Array(h);
+    function writeStr(v, off, s) { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); }
+}
+
+function buildBlobWav(chunks, boundaries) {
+    let pcm = new Uint8Array(0);
+    const SILENCE = {start: 0, comma: 0.1, sentence: 0.3, newline: 0.5};
+    for (let i = 0; i < chunks.length; i++) {
+        if (i > 0) {
+            const tag = (boundaries && boundaries[i]) || 'sentence';
+            const gap = SILENCE[tag] || 0.3;
+            if (gap > 0) {
+                const samples = Math.floor(gap * 44100);
+                const silence = new Uint8Array(samples * 2);  // 16-bit mono, all zeros
+                pcm = concatU8(pcm, silence);
+            }
+        }
+        // Skip 44-byte WAV header from each chunk file
+        const raw = new Uint8Array(chunks[i]);
+        const pcmData = raw.length > 44 ? raw.slice(44) : raw;
+        pcm = concatU8(pcm, pcmData);
+    }
+    const header = buildWavHeader(pcm.length);
+    return new Blob([header, pcm], {type: 'audio/wav'});
+}
+
+function startClientSideStream(jobId) {
+    if (streamRefreshTimer) clearInterval(streamRefreshTimer);
+    audioChunks = [];
+    if (oldBlobUrl) { URL.revokeObjectURL(oldBlobUrl); oldBlobUrl = null; }
+
+    const audio = document.getElementById('replay');
+    let fetchedCount = 0;
+    let currentSrcIndex = -1;  // which chunk-count the current src was built from
+    let swapPending = false;
+
+    async function maybeRefresh() {
+        if (genDone && fetchedCount > 0 && fetchedCount === currentSrcIndex) {
+            // Done fetching everything and audio src is current — stop
+            clearInterval(streamRefreshTimer);
+            streamRefreshTimer = null;
+            return;
+        }
+
+        // Fetch new chunks from server
+        const statusResp = await fetch('/status/' + jobId);
+        if (!statusResp.ok) return;
+        const d = await statusResp.json();
+        if (d.done) genDone = true;
+        const totalChunks = d.chunks_done || 0;
+
+        if (totalChunks > 0 && d.chunk_boundaries && d.chunk_boundaries.length) {
+            chunkBoundaries = d.chunk_boundaries;
+        }
+
+        // Fetch any new chunks
+        while (fetchedCount < totalChunks) {
+            const resp = await fetch('/chunk/' + jobId + '/' + fetchedCount);
+            if (!resp.ok) break;
+            const buf = await resp.arrayBuffer();
+            audioChunks.push(buf);
+            fetchedCount++;
+        }
+
+        if (fetchedCount === 0) return;
+
+        // Decide whether to swap audio src
+        const needSwap = currentSrcIndex < 0
+            || (fetchedCount > currentSrcIndex && genDone)
+            || (fetchedCount > currentSrcIndex && audio.duration > 0 && (audio.duration - audio.currentTime) < 2.0);
+
+        if (!needSwap || swapPending) return;
+
+        swapPending = true;
+        const savePos = audio.currentTime || 0;
+        const blob = buildBlobWav(audioChunks, chunkBoundaries);
+        const url = URL.createObjectURL(blob);
+
+        audio.src = url;
+        audio.play().catch(function() {});
+
+        // Restore position after enough data is loaded
+        audio.addEventListener('canplay', function onCanPlay() {
+            if (savePos > 0.3 && audio.duration > savePos) {
+                audio.currentTime = savePos;
+            }
+            audio.removeEventListener('canplay', onCanPlay);
+            if (oldBlobUrl) URL.revokeObjectURL(oldBlobUrl);
+            oldBlobUrl = url;
+            currentSrcIndex = fetchedCount;
+            swapPending = false;
+            setStatus('streaming... ' + fetchedCount + '/' + (d.total || '?') + ' chunks');
+        }, { once: true });
+    }
+
+    // Initial fetch and play
+    maybeRefresh();
+    streamRefreshTimer = setInterval(maybeRefresh, 2000);
+}
+
 function handleGenBtn() {
-    if (isGenerating) {
+    if (listenMode) {
+        listen();
+    } else if (isGenerating) {
         cancelGeneration();
     } else {
         generate();
@@ -489,15 +704,66 @@ async function generate() {
     }
 }
 
-// Reconnect on page reload — no Web Audio (no gesture), just track progress
+function startLatestPolling() {
+    if (latestTimer) clearInterval(latestTimer);
+    latestTimer = setInterval(async () => {
+        try {
+            const r = await fetch('/latest');
+            if (!r.ok) return;
+            const d = await r.json();
+            if (d.job_id && d.job_id !== currentJobId) {
+                switchToJob(d.job_id);
+            }
+        } catch (e) {}
+    }, 2000);
+}
+
+function switchToJob(jobId) {
+    currentJobId = jobId;
+    localStorage.setItem('tts_job', jobId);
+    stopAllSources();
+    stopScrubberLoop();
+    if (streamRefreshTimer) { clearInterval(streamRefreshTimer); streamRefreshTimer = null; }
+    if (oldBlobUrl) { URL.revokeObjectURL(oldBlobUrl); oldBlobUrl = null; }
+    audioChunks = [];
+    document.getElementById('scrubber').style.display = 'none';
+    document.getElementById('replayWrap').style.display = 'none';
+    document.getElementById('pauseBtn').style.display = 'block';
+    document.getElementById('pauseBtn').textContent = 'pause';
+    if (audioCtx) { try { audioCtx.close(); } catch(e){} audioCtx = null; }
+    fetchedChunks = 0;
+    fetchingChunks = false;
+    scheduledChunks = 0;
+    pendingBuffers = [];
+    decodedBuffers = [];
+    chunkBoundaries = [];
+    playbackStarted = false;
+    genDone = false;
+    isPaused = false;
+    listenMode = true;
+    setStatus('auto-detected job ' + jobId + '...');
+    document.getElementById('pauseBtn').style.display = 'none';
+    showListenButton();
+    startPolling(jobId);
+}
+
 (function() {
-    const saved = localStorage.getItem('tts_job');
-    if (saved) {
-        currentJobId = saved;
-        setStatus('reconnecting to job ' + saved + '...');
-        setGenBtn('cancel');
-        startPolling(saved);
-    }
+    fetch('/latest').then(r => r.json()).then(d => {
+        if (d.job_id) {
+            switchToJob(d.job_id);
+        } else {
+            const saved = localStorage.getItem('tts_job');
+            if (saved) {
+                switchToJob(saved);
+            }
+        }
+    }).catch(() => {
+        const saved = localStorage.getItem('tts_job');
+        if (saved) {
+            switchToJob(saved);
+        }
+    });
+    startLatestPolling();
 })();
 
 document.getElementById('scrubberTrack').addEventListener('click', function(e) {
@@ -527,6 +793,11 @@ class TTSHandler(BaseHTTPRequestHandler):
                 self._serve_chunk(parts[0], int(parts[1]))
             else:
                 self.send_error(404)
+        elif self.path.startswith("/live/"):
+            job_id = self.path.split("/live/")[1]
+            self._serve_live(job_id)
+        elif self.path == "/latest":
+            self._serve_latest()
         else:
             self.send_error(404)
 
@@ -576,6 +847,9 @@ class TTSHandler(BaseHTTPRequestHandler):
             stderr=subprocess.STDOUT,
             cwd=WORK_DIR,
         )
+
+        global _latest_job_id
+        _latest_job_id = job_id
 
         _jobs[job_id] = {
             "proc": proc,
@@ -730,6 +1004,65 @@ class TTSHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(wav)
+
+    def _serve_live(self, job_id):
+        if job_id not in _jobs:
+            self.send_error(404)
+            return
+        job = _jobs[job_id]
+        tmp_dir = job["tmp_dir"]
+        boundaries = job.get("chunk_boundaries", [])
+
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        # WAV header with unknown sizes (0xFFFFFFFF)
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 0xFFFFFFFF, b"WAVE",
+            b"fmt ", 16, 1, 1, 44100, 44100 * 2, 2, 16,
+            b"data", 0xFFFFFFFF,
+        )
+        self._write_chunked(header)
+
+        chunk_idx = 0
+        try:
+            while True:
+                chunk_path = tmp_dir / f"chunk_{chunk_idx:02d}.wav"
+                if chunk_path.exists():
+                    data = chunk_path.read_bytes()
+                    if len(data) > 44:
+                        if chunk_idx > 0:
+                            tag = boundaries[chunk_idx] if boundaries and chunk_idx < len(boundaries) else "sentence"
+                            gap_s = _BOUNDARY_SILENCE.get(tag, 0.3)
+                            silence = b"\x00\x00" * int(gap_s * 44100)
+                            self._write_chunked(silence)
+                        self._write_chunked(data[44:])
+                    chunk_idx += 1
+                elif job["done"]:
+                    break
+                else:
+                    time.sleep(0.25)
+        except (BrokenPipeError, ConnectionResetError, ConnectionError):
+            pass
+        self._write_chunked(b"", final=True)
+
+    def _write_chunked(self, data: bytes, final: bool = False):
+        if final:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
+        if data:
+            self.wfile.write(f"{len(data):x}\r\n".encode())
+            self.wfile.write(data)
+            self.wfile.write(b"\r\n")
+            self.wfile.flush()
+
+    def _serve_latest(self):
+        self._json_response(200, {"job_id": _latest_job_id})
 
     def _json_response(self, code: int, data: dict):
         body = json.dumps(data).encode()
