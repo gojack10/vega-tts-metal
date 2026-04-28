@@ -1,17 +1,18 @@
 # VEGA TTS — Optimized s1-mini Voice Cloning on Apple Silicon
 
-A high-performance Rust inference engine for real-time voice cloning using the openaudio-s1-mini TTS model on Apple Silicon. Includes 13+ custom Metal GPU compute shaders, achieving ~19x speedup over reference PyTorch while generating natural speech at 2.7x realtime for long-form content.
+A high-performance Rust inference engine for real-time voice cloning using the openaudio-s1-mini TTS model on Apple Silicon. Includes 13+ custom Metal GPU compute shaders, generating natural speech faster than realtime on long-form content (0.75x RT, ~1.34x faster than playback) on an M2 Air.
 
 **Platform:** macOS with Apple Silicon (M2+ tested)  
 **License:** [Fish Audio Research License](LICENSE)
 
 ## Performance
 
-- **Short-form:** ~7.5s for 1.7s audio (19x speedup from ~145s baseline)
-- **Long-form:** ~220s estimated for 81s audio (~2.7x realtime)
-- **Prefill:** 710ms (GPU simdgroup GEMM) | **Decode:** 50ms/token steady-state | **DAC:** 1.6s
-- **Memory bandwidth:** bf16_matvec kernel at 99% efficiency (53 GB/s of 53.3 GB/s raw)
-- **Architecture:** Batched Metal command buffers (1 GPU sync for 28 slow layers, 1 per fast codebook), 14+ GPU kernels, resident KV caches
+Measured on an Apple M2 Air (commit `8dcce9d`, 2026-04-04):
+
+- **Short-form:** 8.6s for 4.8s audio (1.8x realtime; 2 chunks, 101 tokens)
+- **Long-form:** 72.1s for 96.6s audio (**0.75x realtime** — faster than playback; 21 chunks, 2036 tokens)
+- **Memory bandwidth:** bf16_matvec kernel at ~99% of raw memory bandwidth in decode
+- **Architecture:** B=4 batched decode across chunk groups, batched Metal command buffers (1 GPU sync for 28 slow layers, 1 per fast codebook), GPU-resident KV caches with right-sized allocation, GPU-resident DAC decoder with early per-element spawning, 13+ Metal compute shaders
 
 ## Quick Start
 
@@ -73,9 +74,11 @@ python serve.py
 
 ### Key Design Choices
 
-- **GPU-resident KV caches** to minimize CPU↔GPU transfers
-- **bf16_matvec Metal kernel** hitting 99% of raw memory bandwidth in decode
+- **GPU-resident KV caches** with right-sized allocation to minimize CPU↔GPU transfers
+- **bf16_matvec Metal kernel** hitting ~99% of raw memory bandwidth in decode
+- **B=4 batched decode** across grouped chunks for long-form generation
 - **Batched Metal command buffers** — 1 GPU sync for all 28 slow layers, 1 per fast codebook
+- **GPU-resident DAC decoder** with early per-element spawning during decode
 - **Simdgroup GEMM** kernel for prefill
 
 ### Known Limitations
