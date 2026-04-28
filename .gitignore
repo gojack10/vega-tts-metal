@@ -135,6 +135,7 @@ chunks.jsonl
 
 # Local dev scripts (uploads, layer dumps)
 tools/upload.py
+tools/transcribe_lines.py
 engine/tools/upload.py
 tools/dump_*.py
 
